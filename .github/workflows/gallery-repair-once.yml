@@ -1,0 +1,119 @@
+name: Gallery repair verification
+on:
+  push:
+    branches: ['fix/gallery-performance-20261203']
+permissions:
+  contents: write
+jobs:
+  repair:
+    if: "!contains(github.event.head_commit.message, '[gallery-repair-complete]')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-save --package-lock=false playwright && npx playwright install --with-deps chromium
+      - run: python -m pip install pillow
+      - name: Render and verify missing posters
+        run: |
+          python -m http.server 8765 --bind 127.0.0.1 >/tmp/gallery-server.log 2>&1 &
+          node <<'JS'
+          const {chromium}=require('playwright');
+          const fs=require('fs');
+          (async()=>{
+            const browser=await chromium.launch({headless:true});
+            const root='http://127.0.0.1:8765';
+            const catalog=JSON.parse(fs.readFileSync('pieces.json','utf8'));
+            const expected=new Set([877,878,879,880,881,882,883,884,885]);
+            for(const p of catalog){
+              const rel=(p.thumb||p.n+'/thumb.png').split('?')[0];
+              if(fs.existsSync(rel))continue;
+              if(!expected.has(p.n)||rel!==p.n+'/thumb.png')throw Error('Unexpected missing poster '+rel);
+              const ctx=await browser.newContext({viewport:{width:720,height:720},deviceScaleFactor:1,reducedMotion:'no-preference'});
+              const page=await ctx.newPage();
+              const errors=[];page.on('pageerror',e=>errors.push(e.message));
+              await page.route('**/*',r=>r.request().url().startsWith(root+'/')||/^(data:|blob:)/.test(r.request().url())?r.continue():r.abort());
+              const response=await page.goto(root+'/'+p.n+'/',{waitUntil:'load'});
+              await page.waitForTimeout(1800);
+              if(!response.ok()||errors.length)throw Error(p.n+': '+errors.join('; '));
+              await page.screenshot({path:rel,animations:'allow'});
+              await ctx.close();
+              console.log('Captured actual artwork '+p.n);
+            }
+            await browser.close();
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+          python <<'PY'
+          from PIL import Image
+          from pathlib import Path
+          import json
+          p=Path('pieces.json')
+          catalog=json.loads(p.read_text())
+          for item in catalog:
+              n=item['n']
+              path=Path(item.get('thumb',f'{n}/thumb.png').split('?')[0])
+              assert path.is_file(), path
+              if 877<=n<=885:
+                  im=Image.open(path).convert('RGB')
+                  assert im.size==(720,720),path
+                  assert len(im.resize((64,64)).getcolors(4096))>=4, f'Nearly uniform poster {path}'
+                  im.save(path,optimize=True)
+                  print(n,im.size,path.stat().st_size)
+          # Only compare lossless variants for the largest existing raster posters.
+          candidates=sorted(((Path(item.get('thumb',f"{item['n']}/thumb.png").split('?')[0]),item) for item in catalog if item.get('thumb',f"{item['n']}/thumb.png").endswith('.png')),key=lambda t:t[0].stat().st_size,reverse=True)[:25]
+          changed=False
+          for path,item in candidates:
+              if path.stat().st_size<300000: continue
+              dst=path.parent/'thumb-gallery.webp'
+              if dst.exists():continue
+              with Image.open(path) as src:
+                  rgba=src.convert('RGBA')
+                  rgba.save(dst,format='WEBP',lossless=True,method=6,exact=True)
+                  with Image.open(dst) as check:
+                      equal=check.size==rgba.size and check.convert('RGBA').tobytes()==rgba.tobytes()
+              saving=path.stat().st_size-dst.stat().st_size
+              if not equal or saving<50000 or saving/path.stat().st_size<.25:dst.unlink();continue
+              item['galleryThumb']=str(dst)
+              changed=True
+              print('Lossless optimization',path,path.stat().st_size,dst.stat().st_size)
+          if changed:p.write_text(json.dumps(catalog,ensure_ascii=False,indent=2)+'\n')
+          PY
+      - name: Browser smoke test actual Wall and Index
+        run: |
+          python -m http.server 8766 --bind 127.0.0.1 >/tmp/gallery-test-server.log 2>&1 &
+          node <<'JS'
+          const {chromium}=require('playwright');
+          (async()=>{
+            const b=await chromium.launch({headless:true});
+            for(const [name,w,h,dpr] of [['desktop',1440,900,1],['mobile',390,844,2]]){
+              const ctx=await b.newContext({viewport:{width:w,height:h},deviceScaleFactor:dpr,reducedMotion:'reduce',isMobile:name==='mobile',hasTouch:name==='mobile'});
+              const page=await ctx.newPage(),errors=[];
+              page.on('pageerror',e=>errors.push(e.message));
+              page.on('response',r=>{if(r.status()>=400)errors.push(r.status()+' '+r.url())});
+              await page.goto('http://127.0.0.1:8766/');
+              await page.waitForFunction(()=>document.querySelectorAll('.tile img.ready').length>0);
+              await page.waitForFunction(()=>[...document.querySelectorAll('.tile')].filter(t=>{const r=t.getBoundingClientRect(),wall=document.querySelector('#wall').getBoundingClientRect();return r.bottom>wall.top&&r.top<wall.bottom}).every(t=>t.querySelector('img.ready')));
+              console.log(name,'visible Wall posters ready');
+              await page.locator('#view-toggle').click();
+              await page.waitForFunction(()=>document.querySelector('.index-piece img')?.naturalWidth>0);
+              await page.locator('#view-toggle').click();
+              await page.locator('.tile img.ready').filter({visible:true}).first().click({force:true}).catch(()=>{});
+              if(await page.locator('#preview').evaluate(e=>e.open))await page.locator('#preview-close').click();
+              if(errors.length)throw Error(errors.join('\n'));
+              await ctx.close();
+            }
+            await b.close();
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+      - name: Commit generated assets on repair branch only
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add 877/thumb.png 878/thumb.png 879/thumb.png 880/thumb.png 881/thumb.png 882/thumb.png 883/thumb.png 884/thumb.png 885/thumb.png pieces.json
+          find . -mindepth 2 -maxdepth 2 -name thumb-gallery.webp -print0 | xargs -0 -r git add
+          git diff --cached --quiet || git commit -m "Restore actual artwork posters and select lossless variants [gallery-repair-complete]"
+          git push origin HEAD:refs/heads/fix/gallery-performance-20261203
