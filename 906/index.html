@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Conversational Distance</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #32322e; overflow: hidden; height: 100%; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  // Driver: a street-walk scene generator with a fixed intimacy radius.
+  // Seeded vendors, carts, hands and storefronts are generated only inside
+  // conversational distance, never centered, never telephoto; the walk
+  // drifts forward and pauses at scenes of interest; one global #softbw
+  // grade (low contrast, honest grain) plus one warm accent per round.
+  // The pocket camera's permission radius is the system.
+
+  // ---------- seeded RNG (mulberry32) ----------
+  function mulberry32(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function seedFromQuery() {
+    var s = '';
+    try { s = (typeof location !== 'undefined' && location.search) || ''; } catch (e) { s = ''; }
+    var m = /(?:^|[?&])seed=(-?\d+)/.exec(s);
+    if (m) return parseInt(m[1], 10) >>> 0;
+    return 906;
+  }
+  var rng = mulberry32(seedFromQuery());
+
+  // ---------- palette: #softbw, low contrast, honest grain ----------
+  // REFINE: tonal floor lifted, the V3 grade crushed to near-black
+  // (ground #191917, mean frame luminance ~40). Same low-contrast
+  // character, shifted up: ground no darker than ~#2e2e2e, structures
+  // and figures in visible mid-greys, so the street reads on a phone
+  // in daylight. Passers stay the darkest mass in the frame.
+  var GROUND = '#32322e';   // page ground, warm mid grey
+  var FACADE = '#3d3d39';   // storefront faces
+  var FACADE2 = '#43433e';  // storefront variant
+  var FACADE3 = '#383832';  // storefront variant
+  var SIGN = '#585850';     // sign bars
+  var SIGN_TICK = '#7d7d72';// abstract lettering ticks
+  var WINDOW = '#76766a';   // shop windows, lit interior
+  var WINDOW_MULL = '#4e4e46'; // window mullions
+  var AWNING = '#4c4c45';   // awnings
+  var WALK = '#3f3f3a';     // sidewalk
+  var CART = '#4e4e47';     // food cart body
+  var CART_LT = '#5f5f56';  // cart counter
+  var MID = '#75756c';      // mid tone masses
+  var LIGHT = '#acaca0';    // light tone masses
+  var HI = '#dcdcd2';       // highlight tone
+  var INK = '#e6e6de';      // lightest tone (hands)
+  var DARK = '#262624';     // foreground passer masses (darkest in frame)
+  var DARK_HD = '#333330';  // foreground passer heads
+  var CUST_HD = '#8f8f84';  // customer heads, one mass with the body
+  var CAP_DIM = '#a8a89e';  // caption dim
+  var CAP_LT = '#cfcfc6';   // caption light
+
+  // ---------- tunable parameters (variant knobs) ----------
+  var P = {
+    cycle: 34,        // walk cycle in seconds (drift + pause)
+    density: 0.7,     // vendor-scene density multiplier
+    accent: '#c9a44b' // one warm accent per round (ochre)
+  };
+
+  // ---------- canvas / viewport ----------
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var W = 720, H = 720, DPR = 1, S = 1;
+
+  function isPhone() {
+    var sw = 0, sh = 0;
+    if (typeof window !== 'undefined' && window.screen) {
+      sw = window.screen.width || 0; sh = window.screen.height || 0;
+    }
+    var mn = Math.min(sw, sh);
+    if (mn > 0) return mn < 700;
+    return H > W * 1.15;
+  }
+
+  var reducedMotion = false;
+  try {
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+  } catch (e) { reducedMotion = false; }
+
+  // ---------- the walk: drift phases and pauses ----------
+  // Phases [duration seconds at cycle 24, moves 1/0]. Total drift 15 s.
+  var PH = [[5, 1], [3, 0], [6, 1], [2.5, 0], [4, 1], [3.5, 0]];
+  var TOTAL_DRIFT = 15;
+  // camX at each pause (rest frames): start, after drift 1, after drift 2.
+  var STOPS = [0, 5 / 15, 11 / 15];
+
+  function smooth(p) { return p * p * (3 - 2 * p); }
+
+  function camX(t) {
+    var scale = P.cycle / 24;
+    var tc = t % P.cycle;
+    var dist = 0;
+    for (var i = 0; i < PH.length; i++) {
+      var dur = PH[i][0] * scale;
+      if (tc >= dur) {
+        if (PH[i][1]) dist += dur;
+        tc -= dur;
+      } else {
+        if (PH[i][1]) dist += smooth(tc / dur) * dur;
+        break;
+      }
+    }
+    return dist / (TOTAL_DRIFT * scale);
+  }
+
+  // Layer mapping: layer coordinate u in [0,1) wraps across the screen
+  // with a margin of 0.28W on each side, so items slide in and out.
+  function layerX(u, cam, factor) {
+    var v = u - cam * factor;
+    v = v - Math.floor(v);
+    return v * 1.56 * W - 0.28 * W;
+  }
+  // Screen fraction of a wanted offset from center, in layer coords.
+  function fracForOffset(off) { return (0.5 + off + 0.28) / 1.56; }
+
+  // ---------- scene generation (seeded, fixed intimacy radius) ----------
+  // Storefronts: 5 per loop, facade layer (factor 1.0).
+  var shops = [];
+  var shopTones = [FACADE, FACADE2, FACADE3, FACADE2, FACADE];
+  for (var si = 0; si < 5; si++) {
+    shops.push({
+      u: si / 5 + (rng() - 0.5) * 0.02,
+      w: 0.185 + rng() * 0.03,
+      tone: shopTones[si],
+      awning: rng() < 0.7,
+      sign: rng() < 0.85,
+      doorSide: rng() < 0.5 ? 0 : 1,
+      goods: 3 + Math.floor(rng() * 3),
+      accentSign: si === 2 // one storefront carries the accent in its sign
+    });
+  }
+  // Walkers further up the street: small figures on the sidewalk plane,
+  // feet on the pavement, higher up (closer to the horizon) and smaller
+  // the further they stand. They fill the middle band the facades leave.
+  var walkers = [];
+  for (var wi = 0; wi < 3; wi++) {
+    walkers.push({
+      u: rng(),
+      gy: wi === 2 ? 0.72 : 0.58 + rng() * 0.10, // one nearer, larger walker
+      h: wi === 2 ? 165 + rng() * 15 : 120 + rng() * 30,
+      tone: MID,
+      cap: rng() < 0.6
+    });
+  }
+  // Street props against the facades: a crate stack and an A-frame sign.
+  var props = [
+    { u: rng(), kind: 'crates', gy: 0.52 },
+    { u: rng(), kind: 'sign', gy: 0.54 },
+    { u: rng(), kind: 'crates', gy: 0.53 }
+  ];
+  // Vendor scenes: anchored so that at every rest frame of the walk the
+  // vendor sits off-center (offset 0.14..0.34 of W from center), never
+  // centered like a portrait. All offsets share one sign per round, so
+  // vendors anchored to different rest stops stay ~0.55W apart on
+  // screen instead of piling onto one cart. Vendor layer factor 1.12.
+  var vendorCount = Math.round(3 * P.density);
+  var vendorSign = rng() < 0.5 ? -1 : 1;
+  var vendors = [];
+  for (var vi = 0; vi < vendorCount; vi++) {
+    var stop = STOPS[vi % STOPS.length];
+    var off = vendorSign * (0.14 + rng() * 0.20);
+    var vu = stop * 1.12 + fracForOffset(off);
+    vu = vu - Math.floor(vu);
+    vendors.push({
+      u: vu,
+      stop: stop,
+      off: off,
+      cartW: (150 + rng() * 30) * (vi === 0 ? 1.35 : 1), // REFINE: the
+      // stop-0 vendor is the one in frame at t=0; its cart is larger so
+      // frame one carries more weight (the second vendor stays at its
+      // rest stop and is not pulled into frame one)
+      featured: vi === 0,
+      canopy: rng() < 0.8,
+      steam: 2 + Math.floor(rng() * 2),
+      customer: rng() < 0.75,
+      custSide: rng() < 0.5 ? -1 : 1,
+      custGap: 0.06 + rng() * 0.03,
+      custCap: rng() < 0.5,
+      gy: 0.78 + rng() * 0.05, // ground-line stagger for depth variety
+      vendorTone: rng() < 0.5 ? MID : LIGHT,
+      seed: Math.floor(rng() * 100000)
+    });
+  }
+  // One standalone cart with no vendor, further down the street.
+  var loneCart = { u: rng(), w: 130 + rng() * 30 };
+  // Foreground passers: dark silhouettes (head and body one tone) that
+  // drift past close to the lens on the fast layer. Anchored near the
+  // frame edges at frame one, so the walk opens on shoulders entering
+  // the frame, not on a figure mid-frame.
+  var passers = [];
+  for (var pi = 0; pi < 2; pi++) {
+    passers.push({ u: (pi === 0 ? 0.205 : 0.795) + (rng() - 0.5) * 0.02, h: 260 + rng() * 40 });
+  }
+  // Honest grain: static seeded dots, screen-fraction positions.
+  var grain = [];
+  for (var gi = 0; gi < 260; gi++) {
+    grain.push({ x: rng(), y: rng(), r: 0.4 + rng() * 0.9, a: 0.008 + rng() * 0.022 });
+  }
+  var specks = [];
+  for (var qi = 0; qi < 40; qi++) {
+    specks.push({ x: rng(), y: rng(), r: 1.2 + rng() * 1.6, a: 0.006 + rng() * 0.010 });
+  }
+
+  // ---------- resize ----------
+  function resize() {
+    var w = 0, h = 0;
+    if (typeof window !== 'undefined' && window.visualViewport) {
+      w = window.visualViewport.width || 0; h = window.visualViewport.height || 0;
+    }
+    if (!w || !h) {
+      w = (typeof window !== 'undefined' && window.innerWidth) || 720;
+      h = (typeof window !== 'undefined' && window.innerHeight) || 720;
+    }
+    W = Math.round(w); H = Math.round(h);
+    DPR = 1;
+    if (typeof window !== 'undefined' && window.devicePixelRatio) {
+      DPR = Math.min(window.devicePixelRatio, 2);
+    }
+    S = Math.min(W, H) / 720;
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+  }
+
+  // ---------- drawing helpers ----------
+  function rr(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.arc(x + w - r, y + r, r, -Math.PI / 2, 0);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.arc(x + w - r, y + h - r, r, 0, Math.PI / 2);
+    ctx.lineTo(x + r, y + h);
+    ctx.arc(x + r, y + h - r, r, Math.PI / 2, Math.PI);
+    ctx.lineTo(x, y + r);
+    ctx.arc(x + r, y + r, r, Math.PI, Math.PI * 1.5);
+    ctx.closePath();
+  }
+
+  // A loose figure: plain head oval (no features), shoulders, arms.
+  // hx, hy = head center; hh = figure height in px; tone = body tone.
+  // armsDown: true draws arms to the counter; cap: true draws a dark
+  // cap over the top of the head so the plain oval reads as a person.
+  function drawFigure(hx, hy, hh, tone, headTone, armsDown, counterY, cap) {
+    var hrx = hh * 0.085, hry = hh * 0.105;
+    // shoulders: broad trapezoid mass
+    ctx.fillStyle = tone;
+    ctx.beginPath();
+    ctx.moveTo(hx - hh * 0.16, hy + hh * 0.30);
+    ctx.lineTo(hx - hh * 0.13, hy + hh * 0.13);
+    ctx.lineTo(hx + hh * 0.13, hy + hh * 0.13);
+    ctx.lineTo(hx + hh * 0.16, hy + hh * 0.30);
+    ctx.closePath();
+    ctx.fill();
+    // torso down to counter or full height
+    var botY = armsDown && counterY ? counterY : hy + hh * 0.52;
+    ctx.fillRect(hx - hh * 0.13, hy + hh * 0.28, hh * 0.26, Math.max(2, botY - (hy + hh * 0.28)));
+    // arms: thick strokes from shoulders toward the counter
+    if (armsDown && counterY) {
+      ctx.strokeStyle = tone;
+      ctx.lineWidth = hh * 0.045;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(hx - hh * 0.11, hy + hh * 0.16);
+      ctx.lineTo(hx - hh * 0.07, counterY - hh * 0.02);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(hx + hh * 0.11, hy + hh * 0.16);
+      ctx.lineTo(hx + hh * 0.07, counterY - hh * 0.02);
+      ctx.stroke();
+    }
+    // head: plain oval, no features, slightly lighter than the body
+    ctx.fillStyle = headTone;
+    ctx.beginPath();
+    ctx.ellipse(hx, hy, hrx, hry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // cap: a dark half-oval over the top of the head, brim toward the cart
+    if (cap) {
+      ctx.fillStyle = DARK;
+      ctx.beginPath();
+      ctx.ellipse(hx, hy - hry * 0.45, hrx * 1.02, hry * 0.62, 0, Math.PI, Math.PI * 2);
+      ctx.fill();
+      ctx.fillRect(hx - hrx * 0.2, hy - hry * 0.55, hrx * 1.5, hry * 0.18);
+    }
+  }
+
+  // Hands at working distance: the sharpest, lightest shapes in the frame.
+  function drawHands(hx, counterY, spread) {
+    ctx.fillStyle = INK;
+    ctx.globalAlpha = 0.92;
+    rr(hx - spread, counterY - 7 * S, 15 * S, 8 * S, 4 * S);
+    ctx.fill();
+    rr(hx + spread - 15 * S, counterY - 7 * S, 15 * S, 8 * S, 4 * S);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  function drawShop(sh, cam) {
+    var sx = layerX(sh.u, cam, 1.0);
+    var fw = sh.w * 1.56 * W;
+    var yTop = 0.04 * H, yHor = 0.50 * H;
+    if (sx > W + 40 || sx + fw < -40) return;
+    ctx.fillStyle = sh.tone;
+    ctx.fillRect(sx, yTop, fw, yHor - yTop);
+    // sign bar with abstract lettering ticks
+    if (sh.sign) {
+      ctx.fillStyle = sh.accentSign ? P.accent : SIGN;
+      ctx.globalAlpha = sh.accentSign ? 0.85 : 1;
+      ctx.fillRect(sx + fw * 0.06, yTop + 0.028 * H, fw * 0.88, 0.042 * H);
+      ctx.globalAlpha = 1;
+      if (!sh.accentSign) {
+        ctx.fillStyle = SIGN_TICK;
+        var ticks = 4 + (sh.goods % 3);
+        for (var k = 0; k < ticks; k++) {
+          ctx.fillRect(sx + fw * (0.10 + k * 0.16), yTop + 0.038 * H, fw * 0.05, 0.022 * H);
+        }
+      }
+    }
+    // awning: sloped trapezoid with a scalloped lower edge
+    if (sh.awning) {
+      var ay = yTop + 0.10 * H, ah = 0.055 * H;
+      ctx.fillStyle = AWNING;
+      ctx.beginPath();
+      ctx.moveTo(sx + fw * 0.03, ay);
+      ctx.lineTo(sx + fw * 0.97, ay);
+      ctx.lineTo(sx + fw * 0.93, ay + ah);
+      var segs = 10;
+      for (var i = segs; i >= 0; i--) {
+        var f = i / segs;
+        var ax = sx + fw * 0.03 + (fw * 0.90) * f;
+        var ay2 = ay + ah + Math.sin(f * Math.PI * segs) * ah * 0.12;
+        ctx.lineTo(ax, ay2);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    // window with goods silhouettes and mullions
+    var wx = sx + fw * 0.10, ww = fw * (sh.doorSide ? 0.52 : 0.62);
+    var wy = yTop + 0.20 * H, wh = 0.20 * H;
+    ctx.fillStyle = WINDOW;
+    ctx.fillRect(wx, wy, ww, wh);
+    ctx.fillStyle = WINDOW_MULL;
+    ctx.fillRect(wx + ww * 0.48, wy, ww * 0.04, wh);
+    ctx.fillRect(wx, wy + wh * 0.48, ww, wh * 0.04);
+    ctx.fillStyle = FACADE3;
+    for (var g = 0; g < sh.goods; g++) {
+      var gx = wx + ww * (0.08 + g * (0.84 / Math.max(1, sh.goods)));
+      var gh = wh * (0.14 + ((g * 37) % 10) / 50);
+      var gw = ww * (0.08 + ((g * 53) % 10) / 120);
+      ctx.fillRect(gx, wy + wh - gh, gw, gh);
+    }
+    // door, darker, on one side
+    var dx = sh.doorSide ? sx + fw * 0.72 : sx + fw * 0.06;
+    ctx.fillStyle = FACADE3;
+    ctx.fillRect(dx, yTop + 0.19 * H, fw * 0.20, yHor - (yTop + 0.19 * H));
+  }
+
+  // Contact shadow: a soft dark ellipse on the ground plane under a
+  // figure or cart, so it stands on something instead of floating.
+  function drawShadow(x, groundY, w) {
+    ctx.fillStyle = '#000000';
+    ctx.globalAlpha = 0.24;
+    ctx.beginPath();
+    ctx.ellipse(x, groundY + 3 * S, w / 2, Math.max(3 * S, w * 0.055), 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  function drawCart(cx, w, t, withCanopy, seed, groundY, goodsN) {
+    var yGround = groundY || 0.80 * H;
+    var bodyH = 64 * S, bodyW = w * S;
+    var yTop = yGround - bodyH;
+    // wheels
+    ctx.fillStyle = DARK;
+    ctx.beginPath();
+    ctx.arc(cx - bodyW * 0.32, yGround + 2 * S, 12 * S, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx + bodyW * 0.32, yGround + 2 * S, 12 * S, 0, Math.PI * 2);
+    ctx.fill();
+    // body
+    ctx.fillStyle = CART;
+    ctx.fillRect(cx - bodyW / 2, yTop, bodyW, bodyH);
+    // counter, slightly lighter
+    ctx.fillStyle = CART_LT;
+    ctx.fillRect(cx - bodyW / 2, yTop, bodyW, 8 * S);
+    // goods on the counter: small jars and boxes, mid greys
+    var gr = mulberry32(seed || 906);
+    var nGoods = goodsN || 5;
+    for (var g = 0; g < nGoods; g++) {
+      var gx = cx - bodyW / 2 + bodyW * (0.06 + g * (0.88 / Math.max(1, nGoods))) + (gr() - 0.5) * 6 * S;
+      var gh = (8 + gr() * 10) * S;
+      ctx.fillStyle = g % 2 ? LIGHT : MID;
+      ctx.globalAlpha = 0.9;
+      ctx.fillRect(gx, yTop - gh, 10 * S, gh);
+      ctx.globalAlpha = 1;
+    }
+    // canopy: poles and a top with one warm accent band
+    if (withCanopy) {
+      var cy = yTop - 86 * S;
+      ctx.strokeStyle = MID;
+      ctx.lineWidth = 3 * S;
+      ctx.beginPath();
+      ctx.moveTo(cx - bodyW * 0.46, yTop);
+      ctx.lineTo(cx - bodyW * 0.46, cy + 10 * S);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx + bodyW * 0.46, yTop);
+      ctx.lineTo(cx + bodyW * 0.46, cy + 10 * S);
+      ctx.stroke();
+      ctx.fillStyle = AWNING;
+      ctx.fillRect(cx - bodyW * 0.58, cy, bodyW * 1.16, 10 * S);
+      ctx.fillStyle = P.accent;
+      ctx.globalAlpha = 0.9;
+      ctx.fillRect(cx - bodyW * 0.58, cy + 3 * S, bodyW * 1.16, 4 * S);
+      ctx.globalAlpha = 1;
+    }
+    return yTop;
+  }
+
+  function drawSteam(cx, counterY, t, count, seed) {
+    var sr = mulberry32(seed);
+    for (var k = 0; k < count; k++) {
+      var ph = (t * 0.14 + k * 0.37 + sr() * 0.2) % 1;
+      var sx = cx + (sr() - 0.5) * 60 * S + Math.sin(ph * 5 + k) * 3 * S;
+      var sy = counterY - ph * 70 * S;
+      ctx.fillStyle = HI;
+      ctx.globalAlpha = 0.09 * Math.sin(ph * Math.PI);
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, 8 * S, 14 * S, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawVendorScene(v, cam, t) {
+    var cx = layerX(v.u, cam, 1.12);
+    var yGround = v.gy * H;
+    var bodyW = v.cartW * S;
+    if (cx < -bodyW || cx > W + bodyW) return;
+    // contact shadow under the cart, drawn before the cart so it sits on it
+    drawShadow(cx, yGround, bodyW * 1.15);
+    var figH = (v.featured ? 215 : 190) * S;
+    // vendor behind the cart: head and shoulders above the counter,
+    // head kept clear of the canopy line
+    var counterY = drawCart(cx, v.cartW, t, v.canopy, v.seed, yGround, v.featured ? 7 : 5);
+    var vr = mulberry32(v.seed);
+    var vx = cx + (vr() - 0.5) * bodyW * 0.3;
+    drawFigure(vx, counterY - figH * 0.29, figH, v.vendorTone, LIGHT, true, counterY, true);
+    drawHands(vx, counterY, v.featured ? 22 * S : 16 * S);
+    drawSteam(cx, counterY, t, v.steam, v.seed);
+    // featured cart: a crate of goods on display beside the cart, on the
+    // side opposite the customer so it never clips them, with its own
+    // contact shadow, more weight in frame one
+    if (v.featured) {
+      var crateSide = v.customer ? -v.custSide : 1;
+      var crateX = cx + crateSide * bodyW * 0.62;
+      var crateW = 46 * S;
+      drawShadow(crateX, yGround, crateW * 1.4);
+      ctx.fillStyle = MID;
+      ctx.fillRect(crateX - crateW / 2, yGround - 30 * S, crateW, 30 * S);
+      ctx.fillStyle = LIGHT;
+      ctx.globalAlpha = 0.85;
+      ctx.fillRect(crateX - crateW / 2 + 5 * S, yGround - 52 * S, crateW - 10 * S, 22 * S);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = MID;
+      ctx.fillRect(crateX - crateW / 2 + 8 * S, yGround - 62 * S, 10 * S, 10 * S);
+      ctx.fillRect(crateX + 2 * S, yGround - 60 * S, 8 * S, 8 * S);
+    }
+    // customer at talking distance, side-on, back to the camera
+    if (v.customer) {
+      var custX = cx + v.custSide * (bodyW / 2 + v.custGap * 1.56 * W);
+      var custH = 205 * S;
+      drawShadow(custX, yGround, custH * 0.42);
+      drawFigure(custX, yGround - custH * 0.46, custH, MID, CUST_HD, false, 0, v.custCap);
+    }
+  }
+
+  // Street props against the facades: crate stacks and an A-frame sign.
+  function drawProp(pr, cam) {
+    var px = layerX(pr.u, cam, 1.0);
+    var gy = pr.gy * H;
+    if (px < -120 || px > W + 120) return;
+    if (pr.kind === 'crates') {
+      drawShadow(px + 17 * S, gy, 64 * S);
+      ctx.fillStyle = MID;
+      ctx.fillRect(px, gy - 34 * S, 34 * S, 34 * S);
+      ctx.fillStyle = LIGHT;
+      ctx.globalAlpha = 0.7;
+      ctx.fillRect(px + 6 * S, gy - 62 * S, 26 * S, 26 * S);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = MID;
+      ctx.fillRect(px + 36 * S, gy - 26 * S, 26 * S, 26 * S);
+    } else {
+      // A-frame sign: two leaning boards, one face slightly lighter
+      drawShadow(px, gy, 40 * S);
+      ctx.fillStyle = CART;
+      ctx.beginPath();
+      ctx.moveTo(px - 16 * S, gy);
+      ctx.lineTo(px - 8 * S, gy - 52 * S);
+      ctx.lineTo(px + 8 * S, gy - 52 * S);
+      ctx.lineTo(px + 16 * S, gy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = SIGN;
+      ctx.fillRect(px - 6 * S, gy - 46 * S, 12 * S, 8 * S);
+    }
+  }
+
+  function draw(t) {
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    var cam = camX(t);
+    // gentle handheld sway, slow and small, zero at frame one
+    var swayX = reducedMotion ? 0 : Math.sin(t * 0.5) * 4 * S;
+    var swayY = reducedMotion ? 0 : Math.sin(t * 0.35) * 2 * S;
+
+    ctx.fillStyle = GROUND;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.translate(swayX, swayY);
+
+    // sky band above the facades: a touch lighter than the ground
+    ctx.fillStyle = FACADE3;
+    ctx.fillRect(-10, -10, W + 20, 0.05 * H);
+
+    // storefronts
+    for (var i = 0; i < shops.length; i++) drawShop(shops[i], cam);
+
+    // street props against the facades
+    for (var pr = 0; pr < props.length; pr++) drawProp(props[pr], cam);
+
+    var yHor = 0.50 * H;
+
+    // sidewalk: a visible plane with a horizon line where it meets the
+    // facades, so figures stand on something
+    ctx.fillStyle = WALK;
+    ctx.fillRect(-10, yHor, W + 20, 0.44 * H);
+    // horizon line: a light rule along the facade base
+    ctx.fillStyle = HI;
+    ctx.globalAlpha = 0.5;
+    ctx.fillRect(-10, yHor - 1 * S, W + 20, 2 * S);
+    ctx.globalAlpha = 1;
+    // curb line
+    ctx.fillStyle = MID;
+    ctx.globalAlpha = 0.35;
+    ctx.fillRect(-10, yHor, W + 20, 2 * S);
+    ctx.globalAlpha = 1;
+    // slab seams, moving with the street plane
+    ctx.strokeStyle = MID;
+    ctx.globalAlpha = 0.25;
+    ctx.lineWidth = 1;
+    for (var k = 0; k < 14; k++) {
+      var lx = layerX(k / 14, cam, 1.12);
+      ctx.beginPath();
+      ctx.moveTo(lx, yHor + 4 * S);
+      ctx.lineTo(lx - 30 * S, 0.94 * H);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    // a horizontal seam partway down the plane, marking its depth
+    ctx.fillStyle = MID;
+    ctx.globalAlpha = 0.18;
+    ctx.fillRect(-10, 0.68 * H, W + 20, 1 * S);
+    ctx.globalAlpha = 1;
+
+    // near-ground band: a slightly lighter strip of pavement in front
+    // of the carts, so the foreground has a floor
+    ctx.fillStyle = '#474741';
+    ctx.fillRect(-10, 0.87 * H, W + 20, 0.07 * H);
+
+    // walkers further up the street, feet on the pavement
+    for (var wk = 0; wk < walkers.length; wk++) {
+      var wlk = walkers[wk];
+      var wx2 = layerX(wlk.u, cam, 1.12);
+      var wh2 = wlk.h * S;
+      var wgy = wlk.gy * H;
+      drawShadow(wx2, wgy, wh2 * 0.55);
+      drawFigure(wx2, wgy - wh2 * 0.46, wh2, wlk.tone, LIGHT, false, 0, wlk.cap);
+    }
+
+    // lone cart further down the street
+    var lcX = layerX(loneCart.u, cam, 1.12);
+    if (lcX > -200 && lcX < W + 200) {
+      drawShadow(lcX, 0.80 * H, loneCart.w * S * 1.1);
+      drawCart(lcX, loneCart.w, t, false, 777, 0.80 * H);
+    }
+
+    // vendor scenes: carts, vendors, hands, customers
+    for (var v = 0; v < vendors.length; v++) drawVendorScene(vendors[v], cam, t);
+
+    // foreground passers: loose dark masses drifting past close to the lens
+    for (var p = 0; p < passers.length; p++) {
+      var px = layerX(passers[p].u, cam, 1.6);
+      var ph = passers[p].h * S;
+      if (px < -ph || px > W + ph) continue;
+      drawFigure(px, 1.04 * H - ph * 0.42, ph, DARK, DARK, false, 0, false);
+    }
+
+    // soft vignette: the frame feels walked into
+    var vg = ctx.createRadialGradient(W / 2, H * 0.45, Math.min(W, H) * 0.42,
+      W / 2, H * 0.45, Math.max(W, H) * 0.75);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, 'rgba(0,0,0,0.10)');
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, W, H);
+
+    // honest grain
+    ctx.fillStyle = '#ffffff';
+    for (var gi = 0; gi < grain.length; gi++) {
+      var gr = grain[gi];
+      ctx.globalAlpha = gr.a;
+      ctx.beginPath();
+      ctx.arc(gr.x * W, gr.y * H, gr.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (var qi = 0; qi < specks.length; qi++) {
+      var sp = specks[qi];
+      ctx.globalAlpha = sp.a;
+      ctx.beginPath();
+      ctx.arc(sp.x * W, sp.y * H, sp.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.restore();
+
+    // ---------- in-canvas caption ----------
+    var fs1 = Math.max(11, 13 * S);
+    var fs2 = Math.max(10, 11 * S);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '600 ' + fs1 + 'px -apple-system, "Helvetica Neue", Arial, sans-serif';
+    ctx.fillStyle = CAP_LT;
+    ctx.fillText('No. 906 \u00b7 Conversational Distance', 14 * S, H - 30 * S);
+    ctx.font = fs2 + 'px -apple-system, "Helvetica Neue", Arial, sans-serif';
+    ctx.fillStyle = CAP_DIM;
+    ctx.fillText('2004 \u00b7 07 \u00b7 05    Watch the walk drift and pause.', 14 * S, H - 13 * S);
+  }
+
+  // ---------- resize ----------
+  resize();
+
+  // ---------- go ----------
+  draw(0); // frame one: cart left, vendor right, storefronts behind
+  var REST_T = 9.2; // middle of the first pause (7.08-11.33 s at cycle 34)
+  var lastNow = -1;
+  function frame(now) {
+    if (lastNow < 0) lastNow = now;
+    var dt = (now - lastNow) / 1000;
+    lastNow = now;
+    if (dt > 0.05) dt = 0.05;
+    if (dt > 0) {
+      if (reducedMotion) draw(REST_T);
+      else draw(simTime + dt);
+      simTime += dt;
+    }
+    if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(frame);
+  }
+  var simTime = 0;
+  if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
