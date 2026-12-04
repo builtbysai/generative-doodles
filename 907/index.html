@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>The Grab</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #1c130c; overflow: hidden; height: 100%; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  // Driver: a working studio loop plus a tap-fired grab system that captures
+  // the live scene from a pocket-camera angle and keeps the unedited print.
+
+  // ---------- seeded RNG (mulberry32) ----------
+  function mulberry32(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function seedFromQuery() {
+    var s = '';
+    try { s = (typeof location !== 'undefined' && location.search) || ''; } catch (e) { s = ''; }
+    var m = /(?:^|[?&])seed=(-?\d+)/.exec(s);
+    if (m) return parseInt(m[1], 10) >>> 0;
+    return 907;
+  }
+  var rng = mulberry32(seedFromQuery());
+
+  // ---------- palette (strict) ----------
+  var GROUND = '#1c130c';   // page ground, warm dark studio
+  var BACK_TOP = '#4b3524'; // backdrop, tungsten-lit top
+  var BACK_BOT = '#332412'; // backdrop, lower
+  var FLOOR = '#241a10';    // studio floor
+  var FLOOR_LT = '#2e2114'; // floor sheen
+  var BOX_FACE = '#f7f1e3'; // softbox face, softbox white
+  var BOX_EDGE = '#b8ab90'; // softbox housing edge
+  var STAND = '#120d08';    // stands, tripod, camera silhouettes
+  var SKIN = '#c89878';     // model, warm tan tonal mass
+  var SKIN_SH = '#a87a5c';  // model, shaded side
+  var HAIR = '#241a12';     // model, dark hair mass
+  var TOP = '#9c4a28';      // model, rust top
+  var TOP_SH = '#7a381d';   // model, rust top shaded
+  var TROUS = '#2e2620';    // model, dark trousers
+  var REFL = '#d8cfc0';     // reflector disc, pale
+  var PRINT = '#f2ede2';    // grab print border, paper white
+  var GLOVE = '#191411';    // gloved hand, near-black
+  var GRAIN_C = '#ffffff';
+
+  // ---------- tunable parameters (variant knobs) ----------
+  var P = {
+    softboxSide: 'left',  // 'left' or 'right'
+    softboxW: 0.13,       // softbox width as fraction of W
+    softboxH: 0.27,       // softbox height as fraction of H
+    modelX: 0.56,         // model center as fraction of W
+    modelH: 0.52,         // model height as fraction of H
+    tripodX: 0.10,        // tripod center as fraction of W
+    reflectorX: 0.87,     // reflector disc center as fraction of W
+    stoolX: 0.36,         // stool center as fraction of W
+    posePeriod: 14,       // seconds per full pose cycle
+    breathPeriod: 7,      // seconds per softbox breathing cycle
+    grabW: 0.34,          // grab print width as fraction of S
+    grabMax: 4            // cap on kept grabs; oldest drops past this
+  };
+
+  // ---------- canvas / viewport ----------
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var W = 720, H = 720, DPR = 1;
+
+  function isPhone() {
+    var sw = 0, sh = 0;
+    if (typeof window !== 'undefined' && window.screen) {
+      sw = window.screen.width || 0; sh = window.screen.height || 0;
+    }
+    var mn = Math.min(sw, sh);
+    if (mn > 0) return mn < 700;
+    return H > W * 1.15;
+  }
+
+  var reducedMotion = false;
+  try {
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+  } catch (e) { reducedMotion = false; }
+
+  function S() { return Math.min(W, H); }
+
+  // ---------- grain (precomputed, seeded) ----------
+  var grain = [];
+  for (var gi = 0; gi < 260; gi++) {
+    grain.push({ x: rng(), y: rng(), r: 0.4 + rng() * 1.0, a: 0.008 + rng() * 0.018 });
+  }
+
+  // ---------- scene ----------
+  function floorY() { return H * 0.74; }
+
+  function softboxRect() {
+    var w = P.softboxW * W, h = P.softboxH * S();
+    var cx = (P.softboxSide === 'left') ? 0.16 * W : 0.84 * W;
+    return { x: cx - w / 2, y: 0.05 * H, w: w, h: h, cx: cx };
+  }
+
+  // Pose keyframes: arms as angles from straight down (radians, positive
+  // swings the hand outward), head tilt (radians, negative tips back),
+  // torso lean (radians), shoulder rise (fraction of model height).
+  var POSES = [
+    { armL: 0.12, armR: -0.10, head: 0.00, lean: 0.02, rise: 0.00 }, // working, neutral
+    { armL: 0.30, armR: -2.30, head: -0.14, lean: -0.03, rise: 0.02 }, // hand to hair, laugh
+    { armL: 0.62, armR: 0.28, head: 0.08, lean: 0.05, rise: 0.00 }  // mid-turn
+  ];
+  function smooth(f) { return f * f * (3 - 2 * f); }
+  function poseAt(phase) {
+    // phase in [0,1): three keyframes, smooth interpolation, looping.
+    var seg = phase * 3;
+    var i0 = Math.floor(seg) % 3;
+    var i1 = (i0 + 1) % 3;
+    var f = smooth(seg - Math.floor(seg));
+    var a = POSES[i0], b = POSES[i1];
+    return {
+      armL: a.armL + (b.armL - a.armL) * f,
+      armR: a.armR + (b.armR - a.armR) * f,
+      head: a.head + (b.head - a.head) * f,
+      lean: a.lean + (b.lean - a.lean) * f,
+      rise: a.rise + (b.rise - a.rise) * f
+    };
+  }
+
+  function drawBackdrop() {
+    var fy = floorY();
+    var g = ctx.createLinearGradient(0, 0, 0, fy);
+    g.addColorStop(0, BACK_TOP);
+    g.addColorStop(1, BACK_BOT);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, fy);
+    // floor first, so the sweep band never leaves an unpainted gap
+    ctx.fillStyle = FLOOR;
+    ctx.fillRect(0, fy, W, H - fy);
+    // seamless sweep: the backdrop curves into the floor
+    ctx.fillStyle = BACK_BOT;
+    ctx.beginPath();
+    ctx.moveTo(0, fy - H * 0.03);
+    ctx.quadraticCurveTo(W * 0.5, fy + H * 0.04, W, fy - H * 0.03);
+    ctx.lineTo(W, fy + H * 0.08);
+    ctx.lineTo(0, fy + H * 0.08);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = FLOOR_LT;
+    ctx.globalAlpha = 0.5;
+    ctx.fillRect(0, fy + H * 0.08, W, Math.max(2, H * 0.012));
+    ctx.globalAlpha = 1;
+  }
+
+  function drawSoftbox(t) {
+    var b = softboxRect();
+    var breathe = reducedMotion ? 0.9 : 0.85 + 0.15 * Math.sin(t * Math.PI * 2 / P.breathPeriod);
+    // glow halo
+    var gr = ctx.createRadialGradient(b.cx, b.y + b.h / 2, b.w * 0.2, b.cx, b.y + b.h / 2, S() * 0.34);
+    gr.addColorStop(0, 'rgba(247,241,227,' + (0.28 * breathe).toFixed(4) + ')');
+    gr.addColorStop(1, 'rgba(247,241,227,0)');
+    ctx.fillStyle = gr;
+    ctx.fillRect(b.x - S() * 0.34, b.y - S() * 0.34, b.w + S() * 0.68, b.h + S() * 0.68);
+    // housing
+    ctx.fillStyle = BOX_EDGE;
+    ctx.fillRect(b.x - 3, b.y - 3, b.w + 6, b.h + 6);
+    // face
+    ctx.fillStyle = BOX_FACE;
+    ctx.globalAlpha = 0.55 + 0.45 * breathe;
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.globalAlpha = 1;
+    // diffuser grid lines
+    ctx.strokeStyle = 'rgba(120,105,80,0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(b.x + b.w / 2, b.y); ctx.lineTo(b.x + b.w / 2, b.y + b.h);
+    ctx.moveTo(b.x, b.y + b.h / 2); ctx.lineTo(b.x + b.w, b.y + b.h / 2);
+    ctx.stroke();
+    // stand pole and base
+    ctx.fillStyle = STAND;
+    ctx.fillRect(b.cx - 2, b.y + b.h, 4, floorY() - (b.y + b.h));
+    ctx.fillRect(b.cx - S() * 0.03, floorY() - 3, S() * 0.06, 3);
+    // cable on the floor
+    ctx.strokeStyle = STAND;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(b.cx, floorY());
+    ctx.quadraticCurveTo(b.cx + S() * 0.08, floorY() + H * 0.05, b.cx + S() * 0.16, floorY() + H * 0.02);
+    ctx.stroke();
+  }
+
+  function drawReflector() {
+    var cx = P.reflectorX * W, cy = H * 0.60;
+    var rx = S() * 0.065, ry = S() * 0.10;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(0.28);
+    ctx.fillStyle = REFL;
+    ctx.globalAlpha = 0.92;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = 'rgba(60,45,30,0.5)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx * 0.82, ry * 0.85, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawTripod() {
+    var cx = P.tripodX * W, fy = floorY();
+    var camY = fy - S() * 0.22;
+    ctx.strokeStyle = STAND;
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    // three legs
+    ctx.beginPath();
+    ctx.moveTo(cx, camY + H * 0.02);
+    ctx.lineTo(cx - S() * 0.055, fy);
+    ctx.moveTo(cx, camY + H * 0.02);
+    ctx.lineTo(cx + S() * 0.055, fy);
+    ctx.moveTo(cx, camY + H * 0.02);
+    ctx.lineTo(cx, fy);
+    ctx.stroke();
+    // camera body
+    ctx.fillStyle = STAND;
+    ctx.fillRect(cx - S() * 0.028, camY - S() * 0.018, S() * 0.056, S() * 0.036);
+    // lens, pointing at the model
+    var dir = (P.modelX * W > cx) ? 1 : -1;
+    ctx.fillRect(cx + dir * S() * 0.028, camY - S() * 0.010, S() * 0.022, S() * 0.020);
+  }
+
+  function drawStool() {
+    var cx = P.stoolX * W, fy = floorY();
+    var seatY = fy - S() * 0.10;
+    // legs
+    ctx.strokeStyle = '#3a2a1a';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx - S() * 0.03, seatY);
+    ctx.lineTo(cx - S() * 0.045, fy);
+    ctx.moveTo(cx + S() * 0.03, seatY);
+    ctx.lineTo(cx + S() * 0.045, fy);
+    ctx.stroke();
+    // round seat
+    ctx.fillStyle = '#4a3623';
+    ctx.beginPath();
+    ctx.ellipse(cx, seatY, S() * 0.045, S() * 0.012, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // camera bag slumped on the seat
+    ctx.fillStyle = '#241a12';
+    ctx.beginPath();
+    ctx.moveTo(cx - S() * 0.032, seatY - S() * 0.004);
+    ctx.quadraticCurveTo(cx - S() * 0.030, seatY - S() * 0.045, cx, seatY - S() * 0.042);
+    ctx.quadraticCurveTo(cx + S() * 0.030, seatY - S() * 0.045, cx + S() * 0.032, seatY - S() * 0.004);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawModel(phase) {
+    var pose = poseAt(phase);
+    var mh = P.modelH * H;
+    // u is the model's own unit: every figure dimension derives from it,
+    // so the figure keeps its proportions at any aspect ratio.
+    var u = mh / 10;
+    var cx = P.modelX * W;
+    var feetY = floorY() + H * 0.01;
+    var hipY = feetY - 4.8 * u;
+    var shY = feetY - 8.2 * u - pose.rise * mh;
+    var headR = 0.77 * u;
+    var headCy = shY - 0.95 * u;
+    var leanDx = Math.sin(pose.lean) * 1.0 * u;
+
+    ctx.save();
+    ctx.translate(cx + leanDx * 0.5, 0);
+    // legs: two separate tapered masses with a gap, simple shoes
+    ctx.fillStyle = TROUS;
+    ctx.beginPath();
+    ctx.moveTo(-0.46 * u, hipY);
+    ctx.lineTo(-0.08 * u, hipY);
+    ctx.lineTo(-0.12 * u, feetY - 0.15 * u);
+    ctx.lineTo(-0.50 * u, feetY - 0.15 * u);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(0.08 * u, hipY);
+    ctx.lineTo(0.46 * u, hipY);
+    ctx.lineTo(0.50 * u, feetY - 0.15 * u);
+    ctx.lineTo(0.12 * u, feetY - 0.15 * u);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#1a120c';
+    ctx.beginPath();
+    ctx.ellipse(-0.31 * u, feetY - 0.08 * u, 0.39 * u, 0.13 * u, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(0.31 * u, feetY - 0.08 * u, 0.39 * u, 0.13 * u, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // torso: rust top, shoulders wide, waist narrower, shaded side
+    ctx.fillStyle = TOP;
+    ctx.beginPath();
+    ctx.moveTo(-0.96 * u, shY + 0.08 * u);
+    ctx.quadraticCurveTo(-1.07 * u, (shY + hipY) / 2, -0.77 * u, hipY);
+    ctx.lineTo(0.77 * u, hipY);
+    ctx.quadraticCurveTo(1.07 * u, (shY + hipY) / 2, 0.96 * u, shY + 0.08 * u);
+    ctx.quadraticCurveTo(0, shY - 0.19 * u, -0.96 * u, shY + 0.08 * u);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = TOP_SH;
+    ctx.beginPath();
+    ctx.moveTo(0.27 * u, shY + 0.04 * u);
+    ctx.quadraticCurveTo(1.04 * u, (shY + hipY) / 2, 0.77 * u, hipY);
+    ctx.lineTo(0.27 * u, hipY);
+    ctx.closePath();
+    ctx.fill();
+    // neck joins the head to the shoulders
+    ctx.fillStyle = SKIN_SH;
+    ctx.fillRect(-0.23 * u, shY - 0.42 * u, 0.46 * u, 0.50 * u);
+    // arms: upper arm and forearm with an elbow bend, hands as small masses
+    function arm(side, ang) {
+      var sx = side * 0.90 * u, sy = shY + 0.19 * u;
+      var L1 = 2.0 * u, L2 = 1.7 * u;
+      var bend = 0.35; // elbow bend, radians
+      var ex = sx + Math.sin(ang) * L1 * side;
+      var ey = sy + Math.cos(ang) * L1;
+      var a2 = ang + bend * side;
+      var hx = ex + Math.sin(a2) * L2 * side;
+      var hy = ey + Math.cos(a2) * L2;
+      ctx.strokeStyle = TOP;
+      ctx.lineWidth = 0.40 * u;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(ex, ey);
+      ctx.lineTo(hx, hy);
+      ctx.stroke();
+      ctx.fillStyle = SKIN;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 0.25 * u, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    arm(-1, pose.armL);
+    arm(1, pose.armR);
+    // head: featureless tonal mass, tilted by the pose; hair cap over it
+    ctx.save();
+    ctx.translate(leanDx, headCy);
+    ctx.rotate(pose.head);
+    ctx.fillStyle = SKIN;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, headR * 0.86, headR, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = SKIN_SH;
+    ctx.globalAlpha = 0.5;
+    ctx.beginPath();
+    ctx.ellipse(headR * 0.34, headR * 0.10, headR * 0.5, headR * 0.62, 0.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = HAIR;
+    ctx.beginPath();
+    ctx.ellipse(0, -headR * 0.88, headR * 0.88, headR * 0.55, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // The whole scene as a pure function of phase, drawn in screen space.
+  // view offsets the framing for the pocket-camera angle.
+  function drawScene(phase, t, view) {
+    ctx.save();
+    if (view) {
+      ctx.translate(W / 2, H / 2);
+      ctx.rotate(view.rot || 0);
+      ctx.scale(view.sc || 1, view.sc || 1);
+      ctx.translate(-W / 2 + (view.ox || 0) * S(), -H / 2 + (view.oy || 0) * S());
+    }
+    drawBackdrop();
+    drawReflector();
+    drawSoftbox(t);
+    drawStool();
+    drawTripod();
+    drawModel(phase);
+    // grain over the scene
+    ctx.fillStyle = GRAIN_C;
+    for (var i = 0; i < grain.length; i++) {
+      var gr = grain[i];
+      ctx.globalAlpha = gr.a;
+      ctx.beginPath();
+      ctx.arc(gr.x * W, gr.y * H, gr.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+
+  // ---------- grabs ----------
+  // Insert slots, fractions of W/H for the print's top-left corner.
+  // x is chosen so the print (0.34S wide plus border) never clips the
+  // right edge, even when the viewport is square.
+  var SLOTS = [
+    { x: 0.62, y: 0.22 },
+    { x: 0.60, y: 0.58 },
+    { x: 0.62, y: 0.04 },
+    { x: 0.05, y: 0.30 }
+  ];
+  var grabs = [];
+  var slotNext = 0;
+
+  function newGrab(t, phase) {
+    var slot = SLOTS[slotNext % SLOTS.length];
+    slotNext++;
+    var warm = rng() < 0.6;
+    return {
+      slot: slot,
+      // the grab catches a random frame of the motion cycle
+      phase: (phase + 0.12 + rng() * 0.76) % 1,
+      t: t,
+      // pocket-camera angle: offset framing, slight extra zoom, small roll
+      ox: (rng() - 0.5) * 0.16,
+      oy: (rng() - 0.5) * 0.12,
+      sc: 1.06 + rng() * 0.06,
+      rot: (rng() - 0.5) * 0.16, // crooked, 3 to 6 degrees either way
+      rotPrint: (rng() - 0.5) * 0.18,
+      warm: warm,
+      tintA: 0.05 + rng() * 0.04,
+      handEdge: Math.floor(rng() * 4), // 0 bottom, 1 left, 2 right, 3 top
+      handAmt: 0.08 + rng() * 0.06
+    };
+  }
+
+  function drawGlovedHand(g, iw, ih) {
+    // the pocket camera holder's gloved hand intrudes at one edge of the
+    // frame, dark and unposed, never staged in the center.
+    ctx.fillStyle = GLOVE;
+    var a = g.handAmt;
+    ctx.beginPath();
+    if (g.handEdge === 0) { // bottom: thumb and two fingertips
+      ctx.moveTo(0, ih);
+      ctx.lineTo(0, ih * (1 - a * 0.6));
+      ctx.quadraticCurveTo(iw * 0.10, ih * (1 - a), iw * 0.18, ih * (1 - a * 0.5));
+      ctx.quadraticCurveTo(iw * 0.24, ih * (1 - a * 0.8), iw * 0.30, ih * (1 - a * 0.45));
+      ctx.lineTo(iw * 0.30, ih);
+      ctx.closePath();
+    } else if (g.handEdge === 1) { // left: fingertips
+      ctx.moveTo(0, ih * 0.38);
+      ctx.quadraticCurveTo(iw * a, ih * 0.40, iw * a * 0.7, ih * 0.48);
+      ctx.quadraticCurveTo(iw * a * 0.85, ih * 0.56, iw * a * 0.5, ih * 0.62);
+      ctx.lineTo(0, ih * 0.64);
+      ctx.closePath();
+    } else if (g.handEdge === 2) { // right: thumb edge
+      ctx.moveTo(iw, ih * 0.40);
+      ctx.quadraticCurveTo(iw * (1 - a), ih * 0.42, iw * (1 - a * 0.6), ih * 0.50);
+      ctx.quadraticCurveTo(iw * (1 - a * 0.8), ih * 0.58, iw * (1 - a * 0.4), ih * 0.62);
+      ctx.lineTo(iw, ih * 0.64);
+      ctx.closePath();
+    } else { // top: fingers over the edge
+      ctx.moveTo(iw * 0.58, 0);
+      ctx.quadraticCurveTo(iw * 0.62, ih * a, iw * 0.68, ih * a * 0.7);
+      ctx.quadraticCurveTo(iw * 0.74, ih * a * 0.85, iw * 0.80, ih * a * 0.45);
+      ctx.lineTo(iw * 0.82, 0);
+      ctx.closePath();
+    }
+    ctx.fill();
+  }
+
+  function drawGrab(g) {
+    var s = S();
+    var bw = 5; // print border
+    var iw = P.grabW * s, ih = iw * 0.75;
+    var px = g.slot.x * W, py = g.slot.y * H;
+    var cx = px + iw / 2 + bw, cy = py + ih / 2 + bw;
+    ctx.save();
+    // drop shadow, then the crooked print
+    ctx.translate(cx + 4, cy + 5);
+    ctx.rotate(g.rotPrint);
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(-iw / 2 - bw, -ih / 2 - bw, iw + bw * 2, ih + bw * 2);
+    ctx.translate(-4, -5);
+    ctx.fillStyle = PRINT;
+    ctx.fillRect(-iw / 2 - bw, -ih / 2 - bw, iw + bw * 2, ih + bw * 2);
+    // the unedited frame inside the border, from the pocket-camera angle
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(-iw / 2, -ih / 2, iw, ih);
+    ctx.clip();
+    ctx.translate(-iw / 2, -ih / 2);
+    ctx.save();
+    // map the print rect onto the scene: scale the full scene into it
+    ctx.scale(iw / W, ih / H);
+    drawScene(g.phase, g.t, { ox: g.ox, oy: g.oy, sc: g.sc, rot: g.rot });
+    ctx.restore();
+    // honest point-and-shoot grade, slightly off: a warm or cool cast,
+    // grain, and a vignette. No retouching beyond what the camera does.
+    ctx.fillStyle = g.warm ? 'rgba(255,170,80,' + g.tintA.toFixed(4) + ')'
+                           : 'rgba(120,160,220,' + g.tintA.toFixed(4) + ')';
+    ctx.fillRect(0, 0, iw, ih);
+    ctx.fillStyle = '#000000';
+    for (var i = 0; i < 90; i++) {
+      var gr = grain[(i * 7 + grabs.indexOf(g) * 13) % grain.length];
+      ctx.globalAlpha = 0.05 + gr.a * 2;
+      ctx.beginPath();
+      ctx.arc(gr.x * iw, gr.y * ih, gr.r * 0.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    var vg = ctx.createRadialGradient(iw / 2, ih / 2, Math.min(iw, ih) * 0.42,
+                                      iw / 2, ih / 2, Math.max(iw, ih) * 0.72);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, 'rgba(0,0,0,0.28)');
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, iw, ih);
+    drawGlovedHand(g, iw, ih);
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // ---------- caption (895-899 canvas convention) ----------
+  function drawCaption() {
+    var s = S();
+    var titlePx = Math.max(12, Math.round(s * 0.018));
+    var datePx = Math.max(10, Math.round(s * 0.015));
+    var plateX = 14, plateH = 40, plateY = H - plateH - 12;
+    ctx.font = titlePx + 'px sans-serif';
+    var wTitle = ctx.measureText('No.907 – The Grab').width;
+    ctx.font = datePx + 'px sans-serif';
+    var wDate = ctx.measureText('2004 · 07 · 06').width;
+    var plateW = Math.max(wTitle, wDate) + 20;
+    ctx.fillStyle = 'rgba(12,9,7,0.55)';
+    ctx.fillRect(plateX, plateY, plateW, plateH);
+    ctx.fillStyle = 'rgba(238,230,214,0.88)';
+    ctx.font = titlePx + 'px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText('No.907 – The Grab', plateX + 10, plateY + 17);
+    ctx.fillStyle = 'rgba(238,230,214,0.55)';
+    ctx.font = datePx + 'px sans-serif';
+    ctx.fillText('2004 · 07 · 06', plateX + 10, plateY + 33);
+    // hint
+    ctx.fillStyle = 'rgba(238,230,214,0.50)';
+    ctx.font = datePx + 'px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText('Tap to grab the pocket camera and fire one flick.', W - 14, H - 16);
+    ctx.textAlign = 'left';
+  }
+
+  // ---------- resize ----------
+  function resize() {
+    var w = 0, h = 0;
+    if (typeof window !== 'undefined' && window.visualViewport) {
+      w = window.visualViewport.width || 0; h = window.visualViewport.height || 0;
+    }
+    if (!w || !h) {
+      w = (typeof window !== 'undefined' && window.innerWidth) || 720;
+      h = (typeof window !== 'undefined' && window.innerHeight) || 720;
+    }
+    W = Math.round(w); H = Math.round(h);
+    DPR = 1;
+    if (typeof window !== 'undefined' && window.devicePixelRatio) {
+      DPR = Math.min(window.devicePixelRatio, 2);
+    }
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+  }
+
+  // ---------- drawing ----------
+  function draw(t) {
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    var phase = reducedMotion ? 0.18 : (t / P.posePeriod) % 1;
+    drawScene(phase, t, null);
+    for (var i = 0; i < grabs.length; i++) drawGrab(grabs[i]);
+    drawCaption();
+  }
+
+  // ---------- simulation ----------
+  var simTime = 0;
+  var pointerDown = false;
+  var downTime = 0, downX = 0, downY = 0;
+
+  function step(dt) {
+    simTime += dt;
+  }
+
+  // ---------- pointer: tap fires exactly one grab ----------
+  function posOf(e) {
+    var r = null;
+    try { r = canvas.getBoundingClientRect(); } catch (err) { r = null; }
+    if (r && r.width) return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+    return { x: e.clientX || 0, y: e.clientY || 0 };
+  }
+  function onDown(e) {
+    var p = posOf(e);
+    pointerDown = true;
+    downTime = simTime; downX = p.x; downY = p.y;
+    if (e && e.preventDefault) e.preventDefault();
+  }
+  function onUp(e) {
+    if (!pointerDown) return;
+    pointerDown = false;
+    var p = posOf(e);
+    var moved = Math.sqrt((p.x - downX) * (p.x - downX) + (p.y - downY) * (p.y - downY));
+    var held = simTime - downTime;
+    if (held < 0.35 && moved < Math.min(W, H) * 0.02) {
+      var phase = reducedMotion ? 0.18 : (simTime / P.posePeriod) % 1;
+      grabs.push(newGrab(simTime, phase));
+      if (grabs.length > P.grabMax) grabs.shift();
+    }
+    if (e && e.preventDefault) e.preventDefault();
+  }
+  if (canvas.addEventListener) {
+    canvas.addEventListener('pointerdown', onDown);
+    canvas.addEventListener('pointerup', onUp);
+    canvas.addEventListener('pointercancel', onUp);
+  }
+  if (typeof window !== 'undefined') {
+    if (window.visualViewport && window.visualViewport.addEventListener) {
+      window.visualViewport.addEventListener('resize', function () { resize(); draw(simTime); });
+    }
+    if (window.addEventListener) {
+      window.addEventListener('resize', function () { resize(); draw(simTime); });
+    }
+  }
+
+  // ---------- go ----------
+  resize();
+  draw(0); // frame one: fixed phase, drawn synchronously
+  var lastNow = -1;
+  function frame(now) {
+    if (lastNow < 0) lastNow = now;
+    var dt = (now - lastNow) / 1000;
+    lastNow = now;
+    if (dt > 0.05) dt = 0.05;
+    if (dt > 0) { step(dt); draw(simTime); }
+    if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(frame);
+  }
+  if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

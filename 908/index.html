@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>The Old Fashioned Way</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #17100a; overflow: hidden; height: 100%; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  // Driver: a steam-particle system lit by a pulsing direct-flash light
+  // source, rising from a static coil-stack anchor over the vat, with
+  // film grain over the whole frame.
+
+  // ---------- seeded RNG (mulberry32) ----------
+  function mulberry32(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function seedFromQuery() {
+    var s = '';
+    try { s = (typeof location !== 'undefined' && location.search) || ''; } catch (e) { s = ''; }
+    var m = /(?:^|[?&])seed=(-?\d+)/.exec(s);
+    if (m) return parseInt(m[1], 10) >>> 0;
+    return 908;
+  }
+  var rng = mulberry32(seedFromQuery());
+
+  // ---------- palette (strict) ----------
+  var GROUND_TOP = '#241811';   // warm tungsten murk, top of the room
+  var GROUND_BOT = '#0e0906';   // near-black kitchen floor
+  var TUNGSTEN = '#6b4423';     // tungsten lamp glow behind
+  var VAT_BODY_TOP = '#2a1e14'; // vat metal, top
+  var VAT_BODY_BOT = '#0d0805'; // vat metal, bottom
+  var VAT_RIM = '#4a3a2a';      // vat rim metal
+  var RIM_HI = '#8a6a44';       // flash catch on the rim
+  var BROTH = '#2a180c';        // broth surface
+  var BROTH_HI = '#5a3a20';     // broth sheen
+  var COIL = '#7a3220';         // kielbasa browned red, base
+  var COIL_LT = '#b06034';      // coil lit side
+  var COIL_DK = '#4a1e10';      // coil sear shadow
+  var SEAR = '#3a150a';         // dark sear blotches
+  var FAT = '#e8a05e';          // fat glisten
+  var FAT_HOT = '#f0c080';      // hot fat catch
+  var STEAM = '#f5efe6';        // flash-white steam
+  var FLASH_CORE = '#fff8ec';   // the flash burst itself
+  var CAP_TITLE = '#ede6da';
+  var CAP_HINT = '#cfc4ae';
+
+  // ---------- tunable parameters (variant knobs) ----------
+  var P = {
+    steamCount: 160,     // steam particles
+    flashPeriod: 7,       // seconds per flash pulse cycle
+    coilCount: 4,         // coils in the stack
+    steamMaxA: 0.34,      // peak particle alpha before flash scaling
+    riseH: 0.46,          // rise height as a fraction of H
+    grainCount: 1100      // film grain dots
+  };
+
+  // ---------- canvas / viewport ----------
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var W = 720, H = 720, DPR = 1;
+
+  function isPhone() {
+    var sw = 0, sh = 0;
+    if (typeof window !== 'undefined' && window.screen) {
+      sw = window.screen.width || 0; sh = window.screen.height || 0;
+    }
+    var mn = Math.min(sw, sh);
+    if (mn > 0) return mn < 700;
+    return H > W * 1.15;
+  }
+
+  var reducedMotion = false;
+  try {
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+  } catch (e) { reducedMotion = false; }
+
+  function scale() { return Math.min(W, H) / 720; }
+
+  // ---------- geometry ----------
+  // The vat is low and dominant; the field is full-bleed at every size.
+  function geom() {
+    var phone = isPhone();
+    var s = scale();
+    var cx = W * 0.5;
+    var rimY = H * 0.66;
+    var vatRx = W * (phone ? 0.46 : 0.42);
+    var vatRy = H * 0.052;
+    var tr = 0.030 * Math.min(W, H); // coil tube radius
+    return {
+      phone: phone, s: s, cx: cx, rimY: rimY,
+      vatRx: vatRx, vatRy: vatRy, tr: tr,
+      flashX: W * 0.5, flashY: H * 0.12,
+      spawnY: rimY - tr * 0.5,
+      spawnX0: cx - vatRx * 0.82, spawnX1: cx + vatRx * 0.82
+    };
+  }
+  var G = geom();
+
+  // ---------- flash pulse ----------
+  // Slow pulse, ~0.14 Hz at the 7 s period: far under the 14 Hz limit.
+  // Phase offset puts frame one at ~0.85 flash, steam already lit.
+  function flashAt(t) {
+    var ph = (t + 1.0) / P.flashPeriod;
+    var s = 0.5 + 0.5 * Math.sin(ph * Math.PI * 2);
+    var f = 0.28 + 0.72 * s * s;
+    return Math.round(f * 10000) / 10000;
+  }
+
+  // ---------- steam particles ----------
+  // Each particle is a pure function of t: spawn band, rise, wander,
+  // growth and fade envelopes. Deterministic first frame, no wall clock.
+  var particles = [];
+  (function () {
+    for (var i = 0; i < P.steamCount; i++) {
+      particles.push({
+        fx: rng(),                       // spawn position across the vat mouth
+        life: 5.5 + rng() * 4.5,         // seconds to rise the full height
+        phase: rng(),                    // position in the life cycle at t=0
+        r0: 0.010 + rng() * 0.012,       // start radius, fraction of min(W,H)
+        rGrow: 0.030 + rng() * 0.045,    // growth over life, fraction of min(W,H)
+        wAmp: 0.012 + rng() * 0.030,     // horizontal wander amplitude, frac of W
+        wFreq: 0.6 + rng() * 1.4,        // wander cycles per life
+        a: 0.55 + rng() * 0.45           // per-particle alpha weight
+      });
+    }
+  })();
+
+  // Large soft background wisps behind the coils, for depth.
+  var wisps = [];
+  (function () {
+    for (var i = 0; i < 5; i++) {
+      wisps.push({
+        fx: 0.2 + rng() * 0.6,
+        fy: 0.30 + rng() * 0.18,
+        rx: 0.10 + rng() * 0.08,
+        ry: 0.05 + rng() * 0.04,
+        phase: rng() * Math.PI * 2,
+        a: 0.030 + rng() * 0.030
+      });
+    }
+  })();
+
+  // ---------- film grain (precomputed, seeded) ----------
+  var grain = [];
+  (function () {
+    for (var i = 0; i < P.grainCount; i++) {
+      grain.push({
+        x: rng(), y: rng(),
+        r: 0.5 + rng() * 1.1,
+        a: 0.008 + rng() * 0.037,
+        dark: rng() < 0.3
+      });
+    }
+  })();
+
+  // ---------- coil detail (seeded per coil, static) ----------
+  function coilDetail(idx) {
+    var r = mulberry32(908 * 1000 + idx * 77 + 13);
+    var sears = [];
+    for (var i = 0; i < 5; i++) {
+      sears.push({ a0: r() * Math.PI * 2, len: 0.25 + r() * 0.5, a: 0.35 + r() * 0.25 });
+    }
+    var fats = [];
+    for (var j = 0; j < 7; j++) {
+      fats.push({ a: Math.PI * (1.05 + r() * 0.85), rr: 0.5 + r() * 1.8, hot: r() < 0.35 });
+    }
+    return { sears: sears, fats: fats, offX: (r() - 0.5) * 0.03 };
+  }
+  var coilDetails = [];
+  (function () {
+    for (var i = 0; i < P.coilCount; i++) coilDetails.push(coilDetail(i));
+  })();
+
+  // ---------- resize ----------
+  function resize() {
+    var w = 0, h = 0;
+    if (typeof window !== 'undefined' && window.visualViewport) {
+      w = window.visualViewport.width || 0; h = window.visualViewport.height || 0;
+    }
+    if (!w || !h) {
+      w = (typeof window !== 'undefined' && window.innerWidth) || 720;
+      h = (typeof window !== 'undefined' && window.innerHeight) || 720;
+    }
+    W = Math.round(w); H = Math.round(h);
+    DPR = 1;
+    if (typeof window !== 'undefined' && window.devicePixelRatio) {
+      DPR = Math.min(window.devicePixelRatio, 2);
+    }
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    G = geom();
+  }
+
+  // ---------- helpers ----------
+  function rgba(hex, a) {
+    var r = parseInt(hex.slice(1, 3), 16);
+    var g = parseInt(hex.slice(3, 5), 16);
+    var b = parseInt(hex.slice(5, 7), 16);
+    a = Math.round(a * 10000) / 10000;
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')';
+  }
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  // ---------- drawing ----------
+  function drawRoom() {
+    var grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, GROUND_TOP);
+    grad.addColorStop(1, GROUND_BOT);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+    // tungsten lamp glow, upper right, behind the steam
+    var tg = ctx.createRadialGradient(W * 0.82, H * 0.10, 0, W * 0.82, H * 0.10, Math.min(W, H) * 0.55);
+    tg.addColorStop(0, rgba(TUNGSTEN, 0.34));
+    tg.addColorStop(1, rgba(TUNGSTEN, 0));
+    ctx.fillStyle = tg;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function drawWisps(t, flash) {
+    // Soft radial-gradient blobs only: flat ellipses read as hard-edged
+    // plates, which is exactly the atmosphere the prompt forbids.
+    for (var i = 0; i < wisps.length; i++) {
+      var w = wisps[i];
+      var drift = reducedMotion ? 0 : Math.sin(t * 0.07 + w.phase) * W * 0.02;
+      var wx = w.fx * W + drift, wy = w.fy * H;
+      var wr = Math.max(w.rx * W, w.ry * H * 1.6);
+      var a = w.a * (0.4 + 0.6 * flash);
+      var g = ctx.createRadialGradient(wx, wy, 0, wx, wy, wr);
+      g.addColorStop(0, rgba(STEAM, a));
+      g.addColorStop(1, rgba(STEAM, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(wx + wr, wy);
+      ctx.arc(wx, wy, wr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawVat() {
+    var cx = G.cx, rimY = G.rimY, rx = G.vatRx, ry = G.vatRy;
+    // vat body: from the rim down past the bottom edge
+    var grad = ctx.createLinearGradient(0, rimY, 0, H);
+    grad.addColorStop(0, VAT_BODY_TOP);
+    grad.addColorStop(1, VAT_BODY_BOT);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(cx - rx, rimY);
+    ctx.lineTo(cx - rx * 0.94, H);
+    ctx.lineTo(cx + rx * 0.94, H);
+    ctx.lineTo(cx + rx, rimY);
+    ctx.closePath();
+    ctx.fill();
+    // warm sheen on the left of the body, kept very faint so it never
+    // reads as a separate shape
+    ctx.fillStyle = rgba(RIM_HI, 0.045);
+    ctx.beginPath();
+    ctx.ellipse(cx - rx * 0.62, rimY + (H - rimY) * 0.45, rx * 0.16, (H - rimY) * 0.42, 0.08, 0, Math.PI * 2);
+    ctx.fill();
+    // broth surface inside the rim
+    ctx.fillStyle = BROTH;
+    ctx.beginPath();
+    ctx.ellipse(cx, rimY, rx * 0.94, ry * 0.82, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // broth sheen arc, upper left
+    ctx.strokeStyle = rgba(BROTH_HI, 0.55);
+    ctx.lineWidth = Math.max(1.5, G.s * 3);
+    ctx.beginPath();
+    ctx.ellipse(cx, rimY, rx * 0.72, ry * 0.58, 0, Math.PI * 1.15, Math.PI * 1.75);
+    ctx.stroke();
+    // rim ring
+    ctx.strokeStyle = VAT_RIM;
+    ctx.lineWidth = Math.max(2, G.s * 7);
+    ctx.beginPath();
+    ctx.ellipse(cx, rimY, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    // flash catch on the front rim, lower left
+    ctx.strokeStyle = rgba(RIM_HI, 0.55);
+    ctx.lineWidth = Math.max(1.5, G.s * 3.5);
+    ctx.beginPath();
+    ctx.ellipse(cx, rimY, rx * 0.985, ry * 0.94, 0, Math.PI * 0.15, Math.PI * 0.62);
+    ctx.stroke();
+  }
+
+  function drawCoil(idx, cx, cy, rx, ry) {
+    var tr = G.tr;
+    var d = coilDetails[idx];
+    var ccx = cx + d.offX * W;
+    // base tube
+    ctx.strokeStyle = COIL;
+    ctx.lineWidth = tr * 2;
+    ctx.beginPath();
+    ctx.ellipse(ccx, cy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    // inner sear shading: a smaller, darker ring inside, kept faint so
+    // the coil reads as a tube, not a plate
+    ctx.strokeStyle = rgba(COIL_DK, 0.35);
+    ctx.lineWidth = tr * 0.55;
+    ctx.beginPath();
+    ctx.ellipse(ccx, cy, rx - tr * 0.35, ry - tr * 0.35, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    // sear blotches around the ring
+    for (var i = 0; i < d.sears.length; i++) {
+      var s = d.sears[i];
+      ctx.strokeStyle = rgba(SEAR, s.a);
+      ctx.lineWidth = tr * 0.85;
+      ctx.beginPath();
+      ctx.ellipse(ccx, cy, rx, ry, 0, s.a0, s.a0 + s.len);
+      ctx.stroke();
+    }
+    // lit top arc, flash from above
+    ctx.strokeStyle = rgba(COIL_LT, 0.8);
+    ctx.lineWidth = tr * 0.5;
+    ctx.beginPath();
+    ctx.ellipse(ccx, cy, rx, ry, 0, Math.PI * 1.08, Math.PI * 1.92);
+    ctx.stroke();
+    // shadow under the tube, lower arc, for roundness
+    ctx.strokeStyle = rgba(COIL_DK, 0.45);
+    ctx.lineWidth = tr * 0.5;
+    ctx.beginPath();
+    ctx.ellipse(ccx, cy, rx, ry, 0, Math.PI * 0.12, Math.PI * 0.88);
+    ctx.stroke();
+    // fat glisten on the upper arc, hot where the flash catches
+    for (var j = 0; j < d.fats.length; j++) {
+      var f = d.fats[j];
+      var fx = ccx + Math.cos(f.a) * rx;
+      var fy = cy + Math.sin(f.a) * ry;
+      ctx.fillStyle = rgba(f.hot ? FAT_HOT : FAT, f.hot ? 0.9 : 0.65);
+      ctx.beginPath();
+      ctx.moveTo(fx + f.rr, fy);
+      ctx.arc(fx, fy, f.rr * G.s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawCoils() {
+    var cx = G.cx, rimY = G.rimY, tr = G.tr;
+    var radii = [0.30, 0.24, 0.18, 0.13]; // coil rx as fraction of W
+    // draw bottom to top so upper coils overlap the lower ones
+    for (var i = 0; i < P.coilCount; i++) {
+      var rx = radii[i] * W;
+      var ry = rx * 0.28;
+      var cy = rimY - tr * 1.1 - i * tr * 1.7;
+      drawCoil(i, cx, cy, rx, ry);
+    }
+    // one coil draped over the front rim, hanging down the vat body:
+    // a true half-ellipse U, with a centered sheen stripe
+    var dx = cx + G.vatRx * 0.52;
+    var drx = G.vatRx * 0.17, dry = H * 0.11;
+    ctx.strokeStyle = COIL;
+    ctx.lineWidth = tr * 2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.ellipse(dx, rimY - tr * 0.5, drx, dry, 0, 0, Math.PI);
+    ctx.stroke();
+    ctx.strokeStyle = rgba(COIL_LT, 0.6);
+    ctx.lineWidth = tr * 0.6;
+    ctx.beginPath();
+    ctx.ellipse(dx, rimY - tr * 0.5, drx, dry, 0, 0, Math.PI);
+    ctx.stroke();
+    ctx.lineCap = 'butt';
+  }
+
+  function drawSteam(t, flash) {
+    var m = Math.min(W, H);
+    var risePx = P.riseH * H;
+    var flashR = 0.75 * m;
+    for (var i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      var age = (t / p.life + p.phase) % 1;
+      var y = G.spawnY - age * risePx;
+      var x = (G.spawnX0 + p.fx * (G.spawnX1 - G.spawnX0))
+        + Math.sin(age * Math.PI * 2 * p.wFreq + p.phase * Math.PI * 2) * p.wAmp * W;
+      var r = (p.r0 + age * p.rGrow) * m;
+      if (r < 0.5) continue;
+      var env = Math.pow(Math.sin(Math.PI * age), 0.55);
+      var dx = x - G.flashX, dy = y - G.flashY;
+      var dist = Math.sqrt(dx * dx + dy * dy);
+      var fall = 1 - 0.55 * clamp(dist / flashR, 0, 1);
+      var a = P.steamMaxA * p.a * env * flash * fall;
+      if (a < 0.004) continue;
+      var g = ctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, rgba(STEAM, a));
+      g.addColorStop(0.55, rgba(STEAM, a * 0.45));
+      g.addColorStop(1, rgba(STEAM, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawFlash(flash) {
+    // The flash burst: a small hot core plus a soft spill, never a hard
+    // disc. A hard-edged ring reads as a moon, not a flash.
+    var m = Math.min(W, H);
+    var g = ctx.createRadialGradient(G.flashX, G.flashY, 0, G.flashX, G.flashY, m * 0.42);
+    g.addColorStop(0, rgba(FLASH_CORE, 0.45 * flash));
+    g.addColorStop(0.3, rgba(FLASH_CORE, 0.16 * flash));
+    g.addColorStop(1, rgba(FLASH_CORE, 0));
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = rgba(FLASH_CORE, 0.9 * flash);
+    ctx.beginPath();
+    ctx.moveTo(G.flashX + m * 0.012, G.flashY);
+    ctx.arc(G.flashX, G.flashY, m * 0.012, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawVignette() {
+    var m = Math.min(W, H);
+    var g = ctx.createRadialGradient(W / 2, H * 0.45, m * 0.35, W / 2, H * 0.5, m * 0.85);
+    g.addColorStop(0, rgba('#000000', 0));
+    g.addColorStop(1, rgba('#000000', 0.30));
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function drawGrain() {
+    for (var i = 0; i < grain.length; i++) {
+      var gr = grain[i];
+      ctx.fillStyle = gr.dark ? rgba('#000000', gr.a) : rgba('#ffffff', gr.a);
+      ctx.fillRect(gr.x * W, gr.y * H, gr.r, gr.r);
+    }
+  }
+
+  function drawCaption() {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.textBaseline = 'alphabetic';
+    ctx.shadowColor = 'rgba(20,12,6,0.55)';
+    ctx.shadowBlur = 3;
+    ctx.shadowOffsetY = 1;
+    ctx.font = '600 12px -apple-system, "Helvetica Neue", Arial, sans-serif';
+    ctx.fillStyle = CAP_TITLE;
+    ctx.fillText('No.908 \u2013 The Old Fashioned Way   2004 \u00B7 07 \u00B7 07', 14, H - 26);
+    ctx.font = '12px -apple-system, "Helvetica Neue", Arial, sans-serif';
+    ctx.fillStyle = CAP_HINT;
+    ctx.fillText('Watch the steam rise and the flash pulse.', 14, H - 10);
+    ctx.shadowColor = 'rgba(0,0,0,0)';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+  }
+
+  function draw(t) {
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    var flash = flashAt(t);
+    drawRoom();
+    drawWisps(t, flash);
+    drawVat();
+    drawCoils();
+    drawSteam(t, flash);
+    drawFlash(flash);
+    drawVignette();
+    drawGrain();
+    drawCaption();
+  }
+
+  // ---------- boot ----------
+  if (typeof window !== 'undefined') {
+    if (window.visualViewport && window.visualViewport.addEventListener) {
+      window.visualViewport.addEventListener('resize', function () { resize(); draw(simTime); });
+    }
+    if (window.addEventListener) {
+      window.addEventListener('resize', function () { resize(); draw(simTime); });
+    }
+  }
+
+  var simTime = 0;
+  resize();
+  draw(0); // frame one: vat, coil stack, lit steam, grain, caption
+
+  if (!reducedMotion && typeof requestAnimationFrame !== 'undefined') {
+    var lastNow = -1;
+    function frame(now) {
+      if (lastNow < 0) lastNow = now;
+      var dt = (now - lastNow) / 1000;
+      lastNow = now;
+      if (dt > 0.05) dt = 0.05;
+      if (dt > 0) { simTime += dt; draw(simTime); }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  }
+})();
+</script>
+</body>
+</html>

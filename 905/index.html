@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Two Lanes</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #141210; overflow: hidden; height: 100%; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  // Driver: two independent render pipelines with different grain and grade
+  // profiles, synced only in cadence, divided by a hard seam, render the
+  // same seeded street scene twice with no shared color state.
+
+  // ---------- seeded RNG (mulberry32) ----------
+  function mulberry32(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function seedFromQuery() {
+    var s = '';
+    try { s = (typeof location !== 'undefined' && location.search) || ''; } catch (e) { s = ''; }
+    var m = /(?:^|[?&])seed=(-?\d+)/.exec(s);
+    if (m) return parseInt(m[1], 10) >>> 0;
+    return 905;
+  }
+  var SEED = seedFromQuery();
+  var rng = mulberry32(SEED);
+  function r4(x) { return Math.round(x * 10000) / 10000; }
+
+  // ---------- palettes: two independent tables, no shared color value ----------
+  var FILM = {
+    skyTop: '#7a5230', skyBot: '#4a3220', sun: '#e8a54b',
+    bldg: ['#4a3423', '#5d4128', '#3c2a1a'],
+    winLit: '#e8b96a', winDark: '#241708',
+    street: '#2e2118', curb: '#4a3626', cross: '#6b4e33',
+    cart: '#7a4a22', cartDark: '#5d3718',
+    awnA: '#b3541e', awnB: '#e8c88a',
+    figure: '#1c120a', ped: '#241608',
+    steam: '232, 180, 110', wash: '120, 80, 40'
+  };
+  var DIGITAL = {
+    skyTop: '#bfe3f2', skyBot: '#eef7fb', sun: '#ffd23e',
+    bldg: ['#ffffff', '#dfe9ee', '#f4c95d'],
+    winLit: '#7fb8d8', winDark: '#3a5a6e',
+    street: '#8a97a3', curb: '#c8d2d8', cross: '#e8eef2',
+    cart: '#e23b2e', cartDark: '#b02a20',
+    awnA: '#e23b2e', awnB: '#ffffff',
+    figure: '#22303a', ped: '#2b6cb0',
+    steam: '255, 255, 255', wash: '255, 255, 255'
+  };
+
+  // ---------- tunable parameters (variant knobs) ----------
+  var P = {
+    seam: 0.50,        // seam position as a fraction of width (45-55% allowed)
+    cadence: 24,       // shared cadence period in seconds
+    grainFilm: 800,    // film-lane grain dots
+    grainDigital: 40,  // digital-lane grain dots (near none: the lane is clean)
+    vignette: 0.55,    // film-lane flash-falloff strength at the corners
+    blotches: 24       // film-lane large soft blotches
+  };
+
+  // ---------- canvas / viewport ----------
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var W = 720, H = 720, DPR = 1;
+
+  function isPhone() {
+    var sw = 0, sh = 0;
+    if (typeof window !== 'undefined' && window.screen) {
+      sw = window.screen.width || 0; sh = window.screen.height || 0;
+    }
+    var mn = Math.min(sw, sh);
+    if (mn > 0) return mn < 700;
+    return H > W * 1.15;
+  }
+
+  var reducedMotion = false;
+  try {
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+  } catch (e) { reducedMotion = false; }
+
+  function scale() { return Math.min(W, H) / 720; }
+  function capH() { return Math.max(46, Math.round(54 * scale())); }
+  function sceneH() { return H - capH(); }
+
+  // ---------- scene model (one seeded layout, shared by both pipelines) ----------
+  var scene = (function () {
+    var bldgs = [];
+    var x = 0;
+    while (x < 0.98) {
+      var w = 0.20 + rng() * 0.12;
+      if (x + w > 1) w = 1 - x;
+      var cols = 3 + Math.floor(rng() * 4);
+      var rows = 3 + Math.floor(rng() * 3);
+      var lit = [];
+      for (var i = 0; i < cols * rows; i++) lit.push(rng() < 0.42);
+      bldgs.push({
+        x0: x, w: w,
+        top: 0.28 + rng() * 0.14,
+        tone: Math.floor(rng() * 3),
+        cols: cols, rows: rows, lit: lit
+      });
+      x += w;
+    }
+    var puffs = [];
+    for (var p = 0; p < 5; p++) {
+      puffs.push({ bx: (rng() - 0.5) * 0.07, birth: p / 5, wob: rng() * Math.PI * 2 });
+    }
+    return {
+      bldgs: bldgs,
+      sun: { fx: 0.14 + rng() * 0.62, fy: 0.09 + rng() * 0.09, r: 0.030 + rng() * 0.014 },
+      cartCx: 0.38 + rng() * 0.24,
+      cartW: 0.30,
+      vendorSide: rng() < 0.5 ? -1 : 1,
+      puffs: puffs
+    };
+  })();
+
+  // ---------- grain fields (one per pipeline, precomputed, seeded) ----------
+  function grainField(n, seedOff) {
+    var gr = mulberry32(SEED * 7919 + seedOff);
+    var out = [];
+    for (var i = 0; i < n; i++) {
+      out.push({ x: gr(), y: gr(), r: 0.5 + gr() * 1.3, a: 0.02 + gr() * 0.08 });
+    }
+    return out;
+  }
+  var grainFilm = grainField(P.grainFilm, 11);
+  var grainDigital = grainField(P.grainDigital, 23);
+  var blotchFilm = (function () {
+    var gr = mulberry32(SEED * 104729 + 7);
+    var out = [];
+    for (var i = 0; i < P.blotches; i++) {
+      out.push({ x: gr(), y: gr(), r: 18 + gr() * 46, a: 0.015 + gr() * 0.025 });
+    }
+    return out;
+  })();
+
+  // ---------- resize ----------
+  function resize() {
+    var w = 0, h = 0;
+    if (typeof window !== 'undefined' && window.visualViewport) {
+      w = window.visualViewport.width || 0; h = window.visualViewport.height || 0;
+    }
+    if (!w || !h) {
+      w = (typeof window !== 'undefined' && window.innerWidth) || 720;
+      h = (typeof window !== 'undefined' && window.innerHeight) || 720;
+    }
+    W = Math.round(w); H = Math.round(h);
+    DPR = 1;
+    if (typeof window !== 'undefined' && window.devicePixelRatio) {
+      DPR = Math.min(window.devicePixelRatio, 2);
+    }
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+  }
+
+  // ---------- lane drawing ----------
+  // Each lane draws the same scene model with its own palette, grain, and
+  // light model. Nothing is read from the other lane's palette.
+  function drawLane(lane, pal, grain, t) {
+    var sh = sceneH();
+    var sx = lane === 'film' ? 0 : W * P.seam;
+    var sw = lane === 'film' ? W * P.seam : W * (1 - P.seam);
+    var p = ((t % P.cadence) + P.cadence) % P.cadence / P.cadence; // shared cadence phase
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(sx, 0, sw, sh);
+    ctx.clip();
+
+    // sky
+    var sky = ctx.createLinearGradient(0, 0, 0, sh * 0.52);
+    sky.addColorStop(0, pal.skyTop);
+    sky.addColorStop(1, pal.skyBot);
+    ctx.fillStyle = sky;
+    ctx.fillRect(sx, 0, sw, sh * 0.52);
+
+    // sun disc
+    ctx.fillStyle = pal.sun;
+    ctx.beginPath();
+    ctx.arc(sx + scene.sun.fx * sw, scene.sun.fy * sh, scene.sun.r * sh, 0, Math.PI * 2);
+    ctx.fill();
+
+    // buildings
+    for (var b = 0; b < scene.bldgs.length; b++) {
+      var bd = scene.bldgs[b];
+      var bx = sx + bd.x0 * sw, bw = bd.w * sw;
+      var by = bd.top * sh, bh = sh * 0.78 - by;
+      ctx.fillStyle = pal.bldg[bd.tone];
+      ctx.fillRect(bx, by, bw, bh);
+      // windows
+      var ww = bw / bd.cols, wh = bh / bd.rows;
+      for (var r = 0; r < bd.rows; r++) {
+        for (var c = 0; c < bd.cols; c++) {
+          var lit = bd.lit[r * bd.cols + c];
+          ctx.fillStyle = lit ? pal.winLit : pal.winDark;
+          ctx.fillRect(bx + c * ww + ww * 0.22, by + r * wh + wh * 0.24,
+            ww * 0.56, wh * 0.52);
+        }
+      }
+    }
+
+    // street
+    ctx.fillStyle = pal.street;
+    ctx.fillRect(sx, sh * 0.78, sw, sh * 0.22);
+    ctx.fillStyle = pal.curb;
+    ctx.fillRect(sx, sh * 0.78, sw, Math.max(2, sh * 0.008));
+    // crosswalk stripes
+    ctx.fillStyle = pal.cross;
+    for (var k = 0; k < 5; k++) {
+      var zx = sx + sw * (0.08 + k * 0.18);
+      ctx.fillRect(zx, sh * 0.83, sw * 0.07, sh * 0.055);
+    }
+
+    // food cart
+    var cartCx = sx + scene.cartCx * sw;
+    var cartW = scene.cartW * sw;
+    var cartTop = sh * 0.60, cartBot = sh * 0.76;
+    var awnTop = sh * 0.565;
+    // awning: striped trapezoid
+    var stripes = 5;
+    for (var s = 0; s < stripes; s++) {
+      ctx.fillStyle = s % 2 === 0 ? pal.awnA : pal.awnB;
+      var ax0 = cartCx - cartW * 0.56 + (s / stripes) * cartW * 1.12;
+      var ax1 = cartCx - cartW * 0.56 + ((s + 1) / stripes) * cartW * 1.12;
+      ctx.beginPath();
+      ctx.moveTo(ax0, awnTop);
+      ctx.lineTo(ax1, awnTop);
+      ctx.lineTo(ax1 + cartW * 0.03, cartTop);
+      ctx.lineTo(ax0 + cartW * 0.03, cartTop);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // cart body
+    ctx.fillStyle = pal.cart;
+    ctx.fillRect(cartCx - cartW * 0.48, cartTop, cartW * 0.96, cartBot - cartTop);
+    ctx.fillStyle = pal.cartDark;
+    ctx.fillRect(cartCx - cartW * 0.48, cartBot - sh * 0.018, cartW * 0.96, sh * 0.018);
+    // sign board on the cart front
+    ctx.fillStyle = pal.awnB;
+    ctx.fillRect(cartCx - cartW * 0.30, cartTop + sh * 0.018, cartW * 0.60, sh * 0.030);
+    ctx.fillStyle = pal.cartDark;
+    ctx.fillRect(cartCx - cartW * 0.22, cartTop + sh * 0.028, cartW * 0.44, Math.max(1.5, sh * 0.004));
+    // wheels
+    ctx.fillStyle = pal.figure;
+    ctx.beginPath();
+    ctx.arc(cartCx - cartW * 0.32, cartBot + sh * 0.012, sh * 0.016, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cartCx + cartW * 0.32, cartBot + sh * 0.012, sh * 0.016, 0, Math.PI * 2);
+    ctx.fill();
+
+    // vendor figure beside the cart
+    var vx = cartCx + scene.vendorSide * cartW * 0.68;
+    var vy = sh * 0.78; // feet on the street line
+    var vh = sh * 0.105;
+    ctx.fillStyle = pal.figure;
+    ctx.beginPath();
+    ctx.arc(vx, vy - vh * 0.86, vh * 0.13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(vx - vh * 0.16, vy - vh * 0.72);
+    ctx.lineTo(vx + vh * 0.16, vy - vh * 0.72);
+    ctx.lineTo(vx + vh * 0.20, vy);
+    ctx.lineTo(vx - vh * 0.20, vy);
+    ctx.closePath();
+    ctx.fill();
+
+    // pedestrian crossing on the shared cadence, same path in both lanes
+    var px = sx + sw * (0.14 + 0.76 * p);
+    var py = sh * 0.90;
+    var ph = sh * 0.085;
+    var swing = Math.sin(p * Math.PI * 2 * 3) * ph * 0.18;
+    ctx.strokeStyle = pal.ped;
+    ctx.fillStyle = pal.ped;
+    ctx.lineWidth = Math.max(1.5, ph * 0.09);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(px, py - ph * 0.88, ph * 0.13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(px, py - ph * 0.74);
+    ctx.lineTo(px, py - ph * 0.30);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(px, py - ph * 0.30);
+    ctx.lineTo(px - ph * 0.16 + swing, py);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(px, py - ph * 0.30);
+    ctx.lineTo(px + ph * 0.16 - swing, py);
+    ctx.stroke();
+
+    // steam rising from the cart, same births in both lanes
+    for (var i = 0; i < scene.puffs.length; i++) {
+      var pf = scene.puffs[i];
+      var age = (((p - pf.birth) % 1) + 1) % 1;
+      var sxx = cartCx + pf.bx * sw + Math.sin(age * 5 + pf.wob) * sw * 0.008;
+      var syy = cartTop - sh * 0.01 - age * sh * 0.09;
+      var sr = (2 + age * 9) * scale();
+      ctx.fillStyle = 'rgba(' + pal.steam + ',' + r4((1 - age) * (lane === 'film' ? 0.35 : 0.45)) + ')';
+      ctx.beginPath();
+      ctx.arc(sxx, syy, sr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // grain: dense and warm on film, near absent on digital
+    ctx.fillStyle = lane === 'film' ? '#f5e6c8' : '#ffffff';
+    for (var g = 0; g < grain.length; g++) {
+      var gr = grain[g];
+      ctx.globalAlpha = r4(gr.a);
+      ctx.beginPath();
+      ctx.arc(sx + gr.x * sw, gr.y * sh, gr.r * scale(), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    if (lane === 'film') {
+      // large soft blotches, part of the film lane's uneven development
+      ctx.fillStyle = '#e8c88a';
+      for (var bl = 0; bl < blotchFilm.length; bl++) {
+        var bo = blotchFilm[bl];
+        ctx.globalAlpha = r4(bo.a);
+        ctx.beginPath();
+        ctx.arc(sx + bo.x * sw, bo.y * sh, bo.r * scale(), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      // warm wash: lifted blacks
+      ctx.fillStyle = 'rgba(' + pal.wash + ',0.07)';
+      ctx.fillRect(sx, 0, sw, sh);
+      // flash falloff: bright warm center, dark corners
+      var vg = ctx.createRadialGradient(
+        sx + sw * 0.5, sh * 0.42, Math.max(sw, sh) * 0.18,
+        sx + sw * 0.5, sh * 0.42, Math.max(sw, sh) * 0.78);
+      vg.addColorStop(0, 'rgba(60,30,10,0)');
+      vg.addColorStop(0.7, 'rgba(30,16,6,' + r4(P.vignette * 0.33) + ')');
+      vg.addColorStop(1, 'rgba(16,8,3,' + r4(P.vignette) + ')');
+      ctx.fillStyle = vg;
+      ctx.fillRect(sx, 0, sw, sh);
+    } else {
+      // high-key top light, clean finish
+      var tl = ctx.createLinearGradient(0, 0, 0, sh * 0.30);
+      tl.addColorStop(0, 'rgba(255,255,255,0.10)');
+      tl.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = tl;
+      ctx.fillRect(sx, 0, sw, sh * 0.30);
+    }
+    ctx.restore();
+  }
+
+  // ---------- seam: one hard line, no blend zone ----------
+  function drawSeam() {
+    var sh = sceneH();
+    var sx = Math.round(W * P.seam);
+    ctx.fillStyle = '#0d0b09';
+    ctx.fillRect(sx - 1, 0, 2, sh);
+  }
+
+  // ---------- caption, drawn in-canvas ----------
+  function drawCaption() {
+    var sc = scale();
+    var x = Math.round(14 * sc);
+    var y1 = H - capH() + Math.round(22 * sc);
+    var y2 = H - capH() + Math.round(40 * sc);
+    var fontStack = '-apple-system, "Helvetica Neue", Arial, sans-serif';
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+    ctx.font = '600 ' + Math.round(13 * sc) + 'px ' + fontStack;
+    ctx.fillStyle = '#c9c9c4';
+    var title = 'No. 905 \u00b7 Two Lanes';
+    ctx.fillText(title, x, y1);
+    var tw = ctx.measureText(title).width;
+    ctx.font = Math.round(13 * sc) + 'px ' + fontStack;
+    ctx.fillStyle = '#8a8a86';
+    ctx.fillText('  2004 \u00b7 07 \u00b7 04', x + tw, y1);
+    ctx.font = Math.round(12 * sc) + 'px ' + fontStack;
+    ctx.fillStyle = '#6f6f6b';
+    ctx.fillText('Watch both lanes advance on the same cadence.', x, y2);
+  }
+
+  function draw(t) {
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = '#141210';
+    ctx.fillRect(0, 0, W, H);
+    drawLane('film', FILM, grainFilm, t);
+    drawLane('digital', DIGITAL, grainDigital, t);
+    drawSeam();
+    drawCaption();
+  }
+
+  // ---------- simulation ----------
+  var simTime = 0;
+
+  function step(dt) {
+    if (!reducedMotion) simTime += dt;
+  }
+
+  if (typeof window !== 'undefined') {
+    if (window.visualViewport && window.visualViewport.addEventListener) {
+      window.visualViewport.addEventListener('resize', function () { resize(); draw(simTime); });
+    }
+    if (window.addEventListener) {
+      window.addEventListener('resize', function () { resize(); draw(simTime); });
+    }
+  }
+
+  // ---------- go ----------
+  resize();
+  draw(0); // frame one: both lanes at cadence phase 0, pedestrian at the left
+  var lastNow = -1;
+  function frame(now) {
+    if (lastNow < 0) lastNow = now;
+    var dt = (now - lastNow) / 1000;
+    lastNow = now;
+    if (dt > 0.05) dt = 0.05;
+    if (dt > 0) { step(dt); draw(simTime); }
+    if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(frame);
+  }
+  if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
