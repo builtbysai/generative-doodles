@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phase Choir</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0d0b14; height: 100%; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  var TAU = Math.PI * 2;
+
+  // ---------- seeded RNG (mulberry32) ----------
+  function mulberry32(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // ---------- parameters ----------
+  // Kept regime (see process.md): moderate coupling over a broad, smooth
+  // frequency field. The two regimes measured during calibration are
+  // recorded in process.md; these are the shipped values.
+  var DEFAULT_PARAMS = {
+    K: 9.5,           // Kuramoto coupling strength, applied to the neighbor mean
+    omega0: 1.05,     // mean natural frequency, rad/s
+    gradAmp: 0.44,    // amplitude of the smooth seeded frequency field, rad/s
+    shapePow: 1.4,    // field shaping: sign(f)*|f|^shapePow; >1 concentrates
+                      // most cells in a narrow frequency band (one dominant
+                      // entrained mass) with a drifting minority in the tails
+    noiseSigma: 0.05, // per-cell frequency noise (approx. normal), rad/s
+    noiseTilt: 0,     // 0..1: tilts the noise across the frequency field so
+                      // one cluster locks tight and the other stays loose;
+                      // their resultants then differ, and the antiphase
+                      // beat between them cannot cancel the global mean
+    dt: 1 / 30        // fixed simulation timestep, seconds
+  };
+  var DEFAULT_SEED = 7;
+  var DISTURB_RADIUS = 4.5;   // cells
+  var DISTURB_STRENGTH = 3.2; // radians of phase offset at the center
+
+  // Grid sizing: about 46x26 at desktop proportions, adapting to viewport.
+  // Phones (narrow dimension under 700px, or tall aspect) get a finer cell
+  // so the field stays dense and full-bleed.
+  function gridFor(vw, vh) {
+    var phone = (Math.min(vw, vh) < 700) || (vh > vw * 1.15);
+    var cell = phone ? 24 : 28;
+    var cols = Math.round(vw / cell);
+    var rows = Math.round(vh / cell);
+    if (cols < 16) cols = 16; if (cols > 64) cols = 64;
+    if (rows < 16) rows = 16; if (rows > 64) rows = 64;
+    return { cols: cols, rows: rows };
+  }
+
+  // ---------- simulation ----------
+  // A grid of oscillators. Natural frequencies come from a smooth seeded
+  // field (sum of three seeded sinusoids over normalized coordinates) plus
+  // per-cell noise, so order blooms in patches instead of uniformly.
+  // Phases advance in fixed timesteps under Kuramoto coupling to the four
+  // von Neumann neighbors. No clock is read anywhere: the state is a pure
+  // function of the seed, the step count, and recorded disturbances.
+  function createSim(cols, rows, seed, params) {
+    var p = {}, k;
+    for (k in DEFAULT_PARAMS) p[k] = DEFAULT_PARAMS[k];
+    if (params) for (k in params) p[k] = params[k];
+
+    var N = cols * rows;
+    var rng = mulberry32(seed);
+
+    var comps = [], ampSum = 0, c, cp;
+    for (c = 0; c < 3; c++) {
+      var ang = rng() * TAU;
+      cp = {
+        ux: Math.cos(ang), uy: Math.sin(ang),
+        cycles: 0.7 + rng() * 1.5,
+        amp: 0.45 + rng() * 0.55,
+        ph: rng() * TAU
+      };
+      comps.push(cp); ampSum += cp.amp;
+    }
+    function field(nx, ny) {
+      var s = 0, i;
+      for (i = 0; i < comps.length; i++) {
+        cp = comps[i];
+        s += cp.amp * Math.sin(TAU * cp.cycles * (cp.ux * nx + cp.uy * ny) + cp.ph);
+      }
+      return s / ampSum;
+    }
+    function gauss() { return (rng() + rng() + rng() - 1.5) * 2; }
+
+    var omega = new Float64Array(N);
+    var theta = new Float64Array(N);
+    var scratch = new Float64Array(N);
+    var local = new Float32Array(N);
+
+    var idx = 0, x, y;
+    for (y = 0; y < rows; y++) {
+      for (x = 0; x < cols; x++, idx++) {
+        var nx = cols > 1 ? x / (cols - 1) : 0;
+        var ny = rows > 1 ? y / (rows - 1) : 0;
+        var f = field(nx, ny);
+        var fs = f < 0 ? -Math.pow(-f, p.shapePow) : Math.pow(f, p.shapePow);
+        var tiltF = (1 - p.noiseTilt) + p.noiseTilt * (0.3 + 0.7 * (f + 1) / 2);
+        omega[idx] = p.omega0 + p.gradAmp * fs + p.noiseSigma * tiltF * gauss();
+        theta[idx] = 1.5 * f + (rng() * 2 - 1) * 1.15;
+      }
+    }
+
+    var sim = {
+      cols: cols, rows: rows, seed: seed, params: p,
+      theta: theta, omega: omega, local: local, steps: 0,
+
+      step: function () {
+        var dt = p.dt, K = p.K;
+        var th = theta, sc = scratch;
+        for (var yy = 0; yy < rows; yy++) {
+          var off = yy * cols;
+          for (var xx = 0; xx < cols; xx++) {
+            var i = off + xx;
+            var t0 = th[i], sum = 0, n = 0;
+            if (xx > 0)        { sum += Math.sin(th[i - 1] - t0);    n++; }
+            if (xx < cols - 1) { sum += Math.sin(th[i + 1] - t0);    n++; }
+            if (yy > 0)        { sum += Math.sin(th[i - cols] - t0); n++; }
+            if (yy < rows - 1) { sum += Math.sin(th[i + cols] - t0); n++; }
+            var v = t0 + (omega[i] + K * (sum / n)) * dt;
+            v = v % TAU; if (v < 0) v += TAU;
+            sc[i] = v;
+          }
+        }
+        th.set(sc);
+        sim.steps++;
+      },
+
+      // Mean resultant length over all cells.
+      globalR: function () {
+        var re = 0, im = 0, i;
+        for (i = 0; i < N; i++) { re += Math.cos(theta[i]); im += Math.sin(theta[i]); }
+        return Math.sqrt(re * re + im * im) / N;
+      },
+
+      // Mean resultant length over the cells inside a disc (grid coords).
+      discR: function (gx, gy, radius) {
+        var re = 0, im = 0, n = 0;
+        var x0 = Math.max(0, Math.floor(gx - radius)), x1 = Math.min(cols - 1, Math.ceil(gx + radius));
+        var y0 = Math.max(0, Math.floor(gy - radius)), y1 = Math.min(rows - 1, Math.ceil(gy + radius));
+        var r2 = radius * radius;
+        for (var yy = y0; yy <= y1; yy++) {
+          for (var xx = x0; xx <= x1; xx++) {
+            var dx = xx - gx, dy = yy - gy;
+            if (dx * dx + dy * dy <= r2) {
+              var t = theta[yy * cols + xx];
+              re += Math.cos(t); im += Math.sin(t); n++;
+            }
+          }
+        }
+        return n ? Math.sqrt(re * re + im * im) / n : 0;
+      },
+
+      // Per-cell neighborhood coherence: resultant length over the 9x9
+      // block (radius 4). Smaller blocks read near-cream for any smooth
+      // phase field (measured: radius 2 keeps the median above 0.83 even
+      // in developed states); radius 4 separates locked patches (cream)
+      // from traveling-wave slopes (gold) and defect cores (violet).
+      computeLocal: function () {
+        for (var yy = 0; yy < rows; yy++) {
+          for (var xx = 0; xx < cols; xx++) {
+            var re = 0, im = 0, n = 0;
+            for (var dy = -4; dy <= 4; dy++) {
+              var y2 = yy + dy; if (y2 < 0 || y2 >= rows) continue;
+              for (var dx = -4; dx <= 4; dx++) {
+                var x2 = xx + dx; if (x2 < 0 || x2 >= cols) continue;
+                var t = theta[y2 * cols + x2];
+                re += Math.cos(t); im += Math.sin(t); n++;
+              }
+            }
+            local[yy * cols + xx] = Math.sqrt(re * re + im * im) / n;
+          }
+        }
+      },
+
+      // A swirl of phase offsets around (gx, gy), in grid coordinates.
+      // This is the drag disturbance: it perturbs the system itself, and
+      // the coupling then heals it.
+      disturb: function (gx, gy, radius, strength, swirl) {
+        var R = radius * 1.6;
+        var x0 = Math.max(0, Math.floor(gx - R)), x1 = Math.min(cols - 1, Math.ceil(gx + R));
+        var y0 = Math.max(0, Math.floor(gy - R)), y1 = Math.min(rows - 1, Math.ceil(gy + R));
+        for (var yy = y0; yy <= y1; yy++) {
+          for (var xx = x0; xx <= x1; xx++) {
+            var dx = xx - gx, dy = yy - gy;
+            var d = Math.sqrt(dx * dx + dy * dy);
+            if (d >= R) continue;
+            var fall = Math.exp(-(d * d) / (radius * radius));
+            var a = Math.atan2(dy, dx);
+            var i = yy * cols + xx;
+            // The radial term (d * 1.05) winds the offset pattern through
+            // several turns across the disc, so the wound is a genuine
+            // scramble, not a smooth rotation the disc resultant survives.
+            var v = theta[i] + strength * fall * Math.sin(2 * a + swirl + d * 1.05);
+            v = v % TAU; if (v < 0) v += TAU;
+            theta[i] = v;
+          }
+        }
+      }
+    };
+    sim.computeLocal();
+    return sim;
+  }
+
+  // ---------- coherence color ramp ----------
+  // Dim violet where incoherent, warm gold where coherent, cream at peak.
+  var RAMP_STOPS = [
+    [0.00, 54, 38, 92],
+    [0.38, 150, 66, 116],
+    [0.68, 233, 166, 63],
+    [1.00, 252, 242, 218]
+  ];
+  var LUT = [];
+  (function buildLUT() {
+    for (var i = 0; i < 256; i++) {
+      var c = i / 255, s = 0;
+      while (s < RAMP_STOPS.length - 2 && c > RAMP_STOPS[s + 1][0]) s++;
+      var a = RAMP_STOPS[s], b = RAMP_STOPS[s + 1];
+      var t = (c - a[0]) / (b[0] - a[0]);
+      var r = Math.round(a[1] + (b[1] - a[1]) * t);
+      var g = Math.round(a[2] + (b[2] - a[2]) * t);
+      var bl = Math.round(a[3] + (b[3] - a[3]) * t);
+      LUT.push('rgb(' + r + ',' + g + ',' + bl + ')');
+    }
+  })();
+
+  // ---------- drawing ----------
+  // Each cell is a short capsule (a thick round-capped stroke) rotated by
+  // its phase, colored by its neighborhood coherence, on near-black.
+  function drawSim(ctx, sim, vw, vh) {
+    ctx.fillStyle = '#0d0b14';
+    ctx.fillRect(0, 0, vw, vh);
+    sim.computeLocal();
+    var cols = sim.cols, rows = sim.rows;
+    var cw = vw / cols, ch = vh / rows;
+    var cell = Math.min(cw, ch);
+    var halfStem = cell * 0.17;
+    ctx.lineWidth = cell * 0.34;
+    ctx.lineCap = 'round';
+    var th = sim.theta, loc = sim.local;
+    for (var y = 0; y < rows; y++) {
+      var cy = (y + 0.5) * ch;
+      for (var x = 0; x < cols; x++) {
+        var i = y * cols + x;
+        var a = th[i];
+        var dx = Math.cos(a) * halfStem, dy = Math.sin(a) * halfStem;
+        var cx = (x + 0.5) * cw;
+        var ci = Math.round(loc[i] * 255);
+        if (ci < 0) ci = 0; if (ci > 255) ci = 255;
+        ctx.strokeStyle = LUT[ci];
+        ctx.beginPath();
+        ctx.moveTo(cx - dx, cy - dy);
+        ctx.lineTo(cx + dx, cy + dy);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // ---------- harness API ----------
+  // The core step function and drawing are reachable from the evaluated
+  // script's scope so a Node harness can load the piece, step the sim a
+  // fixed number of steps, and render developed states without a browser.
+  var api = {
+    createSim: createSim,
+    gridFor: gridFor,
+    drawSim: drawSim,
+    DEFAULT_PARAMS: DEFAULT_PARAMS,
+    DEFAULT_SEED: DEFAULT_SEED,
+    DISTURB_RADIUS: DISTURB_RADIUS,
+    DISTURB_STRENGTH: DISTURB_STRENGTH
+  };
+  if (typeof window !== 'undefined') window.PhaseChoir = api;
+  if (typeof globalThis !== 'undefined') globalThis.PhaseChoir = api;
+
+  // ---------- page wiring ----------
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+
+  function viewSize() {
+    var vv = window.visualViewport;
+    var w = vv && vv.width ? vv.width : window.innerWidth;
+    var h = vv && vv.height ? vv.height : window.innerHeight;
+    return [Math.max(50, Math.floor(w)), Math.max(50, Math.floor(h))];
+  }
+  function isPhone(vw, vh) {
+    var mn = 9999;
+    if (window.screen) mn = Math.min(window.screen.width, window.screen.height);
+    if (mn < 700) return true;
+    return vh > vw * 1.15;
+  }
+
+  var seed = DEFAULT_SEED;
+  var search = '';
+  if (typeof location !== 'undefined' && location.search) search = location.search;
+  var sm = /[?&]seed=(\d+)/.exec(search);
+  if (sm) seed = parseInt(sm[1], 10) >>> 0;
+
+  var size = viewSize();
+  var VW = size[0], VH = size[1];
+  var dpr = window.devicePixelRatio || 1;
+  if (dpr > 2) dpr = 2;
+  var g = gridFor(VW, VH);
+  var sim = createSim(g.cols, g.rows, seed, null);
+  api.pageSim = sim;
+  api.isPhone = isPhone(VW, VH);
+
+  function fitCanvas() {
+    canvas.width = Math.round(VW * dpr);
+    canvas.height = Math.round(VH * dpr);
+  }
+  fitCanvas();
+
+  function draw() {
+    canvas.style.width = VW + 'px';
+    canvas.style.height = VH + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawSim(ctx, sim, VW, VH);
+  }
+  draw(); // frame one: the seeded initial state, drawn synchronously
+
+  function onResize() {
+    var s = viewSize();
+    if (s[0] === VW && s[1] === VH) return;
+    VW = s[0]; VH = s[1];
+    fitCanvas();
+    draw(); // the sim is not rebuilt; the field rescales to the new viewport
+  }
+  window.addEventListener('resize', onResize);
+  if (window.visualViewport && window.visualViewport.addEventListener) {
+    window.visualViewport.addEventListener('resize', onResize);
+  }
+
+  // Drag injects a phase disturbance the coupling then heals.
+  var dragging = false, px = 0, py = 0, swirl = 0;
+  function poke(scale) {
+    var gx = (px / VW) * sim.cols - 0.5;
+    var gy = (py / VH) * sim.rows - 0.5;
+    swirl += 0.9;
+    sim.disturb(gx, gy, DISTURB_RADIUS, DISTURB_STRENGTH * scale, swirl);
+  }
+  function onDown(e) { dragging = true; px = e.clientX; py = e.clientY; poke(1.0); draw(); }
+  function onMove(e) { if (!dragging) return; px = e.clientX; py = e.clientY; }
+  function onUp() { dragging = false; }
+  if (typeof window.PointerEvent !== 'undefined') {
+    canvas.addEventListener('pointerdown', onDown);
+    canvas.addEventListener('pointermove', onMove);
+    canvas.addEventListener('pointerup', onUp);
+    canvas.addEventListener('pointercancel', onUp);
+  } else {
+    canvas.addEventListener('mousedown', onDown);
+    canvas.addEventListener('mousemove', onMove);
+    canvas.addEventListener('mouseup', onUp);
+  }
+
+  // Fixed-timestep loop: elapsed real time only decides HOW MANY fixed
+  // steps to take; the state itself is a function of step count + events.
+  var DT = sim.params.dt;
+  var acc = 0, last = -1;
+  function loop(ts) {
+    if (last < 0) last = ts;
+    var el = (ts - last) / 1000;
+    last = ts;
+    if (el > 0.12) el = 0.12;
+    if (el < 0) el = 0;
+    acc += el;
+    var n = 0;
+    while (acc >= DT && n < 8) { sim.step(); acc -= DT; n++; }
+    if (n === 8) acc = 0;
+    if (dragging) poke(0.5);
+    draw();
+    requestAnimationFrame(loop);
+  }
+  if (typeof requestAnimationFrame !== 'undefined') {
+    requestAnimationFrame(loop);
+  }
+})();
+</script>
+</body>
+</html>
