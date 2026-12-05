@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>No.917 – Canon P / Nikon F5</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #1a1a1a; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="piece"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  // ---------- seed ----------
+  function parseSeed() {
+    var m = /[?&]seed=([^&]*)/.exec(location.search || '');
+    if (m) {
+      var n = parseInt(decodeURIComponent(m[1]), 10);
+      if (isFinite(n)) return n >>> 0;
+    }
+    return 917;
+  }
+  var SEED = parseSeed();
+
+  // ---------- PRNG ----------
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Round every fading alpha to 4 decimals (node-canvas quirk: scientific
+  // notation alpha parses as opaque).
+  function rgba(r, g, b, a) {
+    var ar = Math.round(a * 10000) / 10000;
+    if (ar < 0) ar = 0; if (ar > 1) ar = 1;
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + ar + ')';
+  }
+  function gray(v, a) { return rgba(v, v, v, a); }
+
+  // ---------- parameters (variant 1: baseline) ----------
+  var P = {
+    grainCanon: 900, grainNikon: 300, grainContax: 260,
+    figures: 9,
+    flare: 1.0,
+    nikonContrast: 1.0,
+    shadowLen: 2.4
+  };
+
+  // ---------- canvas ----------
+  var canvas = document.getElementById('piece');
+  var ctx = canvas.getContext('2d');
+  var W = 0, H = 0, DPR = 1, lastT = 0;
+
+  function isPhone() {
+    var sw = window.screen ? window.screen.width : 0;
+    var sh = window.screen ? window.screen.height : 0;
+    var mn = Math.min(sw, sh);
+    if (mn > 0 && mn < 700) return true;
+    var w = window.innerWidth || 0, h = window.innerHeight || 0;
+    return w > 0 && h > w * 1.15;
+  }
+
+  function resize() {
+    var vv = window.visualViewport;
+    var w = vv ? vv.width : window.innerWidth;
+    var h = vv ? vv.height : window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(w * DPR);
+    canvas.height = Math.round(h * DPR);
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    W = w; H = h;
+    draw(lastT);
+  }
+
+  // ---------- the corner: Broad and Walnut, one fixed layout ----------
+  // World x runs 0..1.2 in units of W; the view shows 0..1 plus pan.
+  var FIGURES = [];
+  var LAMP_X = 0.74, HYDRANT_X = 0.18;
+
+  function buildWorld(seed) {
+    var rnd = mulberry32(seed >>> 0);
+    FIGURES = [];
+    var kinds = ['elder', 'kid', 'adult', 'elder', 'kid', 'adult', 'adult', 'kid', 'elder'];
+    for (var i = 0; i < P.figures; i++) {
+      var x = 0.04 + i * (0.92 / (P.figures - 1)) + (rnd() - 0.5) * 0.08;
+      FIGURES.push({
+        x: x,
+        z: 0.72 + rnd() * 0.28,          // depth: scales height, 1 is nearest
+        kind: kinds[i % kinds.length],
+        tone: 28 + Math.floor(rnd() * 3) * 22,   // coat gray (B&W lanes)
+        warm: [178, 96, 52, 96, 52, 148, 116, 64, 84][i % 9], // coat hue (Contax)
+        face: true,                  // candid at wariness 0: everyone faces the camera
+        exitDir: x < 0.5 ? -1 : 1,   // wary figures drift away from the camera at center
+        driftF: 0.7 + rnd() * 0.6,    // per-figure drift amount, keeps them from piling up
+        bob: rnd() * 6.283,
+        walk: rnd() * 6.283
+      });
+    }
+  }
+
+  // ---------- state machine ----------
+  // wariness 0 calm, 1 wary, 2 leaving, 3 mostly gone. Driven only by
+  // shutter loudness: Canon P loudness 0, Nikon F5 loudness 1, Contax 0.
+  var CAMERAS = {
+    canon:  { tag: '#canonp',   loud: 0, name: 'Canon P' },
+    nikon:  { tag: '#nikonf5',  loud: 1, name: 'Nikon F5' },
+    contax: { tag: '#contaxg2', loud: 0, name: 'Contax G2' }
+  };
+  var CAM_ORDER = ['canon', 'nikon', 'contax'];
+  var state = null;
+
+  function resetRound(round) {
+    state = {
+      round: round,
+      camera: 'canon',
+      wariness: 0,
+      frames: [],          // accumulated shots, in order
+      contaxUsed: false,  // Contax fires exactly once per round
+      goldenHold: 0,      // seconds left showing the Contax frame
+      flash: 0,           // F5 shutter-flash white, decays
+      pan: 0, panTarget: 0,
+      shot: 0
+    };
+    buildWorld((SEED * 31 + round * 1013) >>> 0);
+  }
+  resetRound(0);
+
+  function visibleFigures() {
+    // Figures whose drifted position is still inside the view.
+    var n = 0;
+    for (var i = 0; i < FIGURES.length; i++) {
+      if (figureX(FIGURES[i]) > -0.06 && figureX(FIGURES[i]) < 1.06) n++;
+    }
+    return n;
+  }
+  function turnedFigures() {
+    var n = 0;
+    for (var i = 0; i < FIGURES.length; i++) {
+      if (!figureFacing(FIGURES[i])) n++;
+    }
+    return n;
+  }
+  function figureDrift(f) {
+    // Drift grows with wariness; at 3 the outer figures have left the frame.
+    if (state.wariness < 2) return 0;
+    return f.exitDir * (state.wariness - 1) * 0.20 * f.driftF;
+  }
+  function figureX(f) {
+    return f.x + figureDrift(f) + state.pan * 0.001;
+  }
+  function figureFacing(f) {
+    // Wariness turns figures away from the camera, seeded per figure so
+    // the count is deterministic for a given wariness level.
+    if (state.wariness === 0) return f.face;
+    var r = mulberry32((SEED + Math.round(f.x * 1000) * 7 + state.wariness * 131) >>> 0);
+    return r() > 0.28 * state.wariness ? f.face : false;
+  }
+
+  function shutter() {
+    var cam = state.camera;
+    if (cam === 'contax' && state.contaxUsed) return false; // one per round
+    state.shot++;
+    state.frames.push({ camera: cam, n: state.shot });
+    if (cam === 'nikon') {
+      state.wariness = Math.min(3, state.wariness + 1);
+      state.flash = 1;
+    }
+    if (cam === 'contax') {
+      state.contaxUsed = true;
+      state.goldenHold = 4;
+    }
+    draw(lastT);
+    return true;
+  }
+
+  function nextRound() {
+    resetRound(state.round + 1);
+  }
+
+  function selectCamera(name) {
+    if (!CAMERAS[name]) return;
+    if (name === 'contax' && state.contaxUsed) return; // spent this round
+    state.camera = name;
+    draw(lastT);
+  }
+
+  // ---------- drawing helpers ----------
+  function rect(x, y, w, h) { ctx.fillRect(x, y, w, h); }
+
+  // Grain: paired arcs with a moveTo before every arc (node-canvas quirk).
+  function grain(count, size, alphaMax, rnd) {
+    for (var i = 0; i < count; i++) {
+      var x = rnd() * W, y = rnd() * H;
+      var a = 0.03 + rnd() * alphaMax;
+      ctx.fillStyle = rnd() < 0.5 ? gray(255, a) : gray(0, a);
+      ctx.beginPath();
+      ctx.moveTo(x + size, y);
+      ctx.arc(x, y, size * (0.5 + rnd() * 0.5), 0, 6.2832);
+      ctx.fill();
+    }
+  }
+
+  function drawSky(lane, t) {
+    var g;
+    if (lane === 'contax') {
+      g = ctx.createLinearGradient(0, 0, 0, H * 0.46);
+      g.addColorStop(0, '#e8a34e');
+      g.addColorStop(0.55, '#f2c078');
+      g.addColorStop(1, '#e9b96a');
+    } else if (lane === 'nikon') {
+      g = ctx.createLinearGradient(0, 0, 0, H * 0.46);
+      g.addColorStop(0, '#5a5a5a');
+      g.addColorStop(1, '#c8c8c8');
+    } else {
+      g = ctx.createLinearGradient(0, 0, 0, H * 0.46);
+      g.addColorStop(0, '#8f8f8f');
+      g.addColorStop(1, '#bdbdbd');
+    }
+    ctx.fillStyle = g;
+    rect(0, 0, W, H * 0.46 + 1);
+    // sun glow, Contax only
+    if (lane === 'contax') {
+      var sg = ctx.createRadialGradient(W * 0.86, H * 0.10, 4, W * 0.86, H * 0.10, H * 0.42);
+      sg.addColorStop(0, rgba(255, 240, 200, 0.85));
+      sg.addColorStop(0.25, rgba(255, 214, 140, 0.35));
+      sg.addColorStop(1, rgba(255, 214, 140, 0));
+      ctx.fillStyle = sg;
+      rect(0, 0, W, H * 0.46);
+    }
+  }
+
+  // Buildings with parallax; lane decides grade and detail.
+  function drawBuildings(lane, t) {
+    var u = Math.min(W, H);
+    var panB = state.pan * 0.35;
+    var skyH = H * 0.46;
+    var base = H * 0.62;
+    function facade(x0, w, tone, winTone, detail) {
+      ctx.fillStyle = tone;
+      rect(x0 - panB, 0, w, base);
+      // window grid
+      var cols = Math.max(2, Math.floor(w / (u * 0.085)));
+      var rows = 4;
+      var ww = w / cols, wh = (base * 0.82) / rows;
+      for (var c = 0; c < cols; c++) {
+        for (var r = 0; r < rows; r++) {
+          var wx = x0 - panB + c * ww + ww * 0.18;
+          var wy = 12 + r * wh + wh * 0.16;
+          ctx.fillStyle = winTone;
+          rect(wx, wy, ww * 0.64, wh * 0.62);
+          if (detail) {
+            // mullion cross: the sharpness Contax is allowed to keep
+            ctx.fillStyle = tone;
+            rect(wx + ww * 0.30, wy, Math.max(1, u * 0.004), wh * 0.62);
+            rect(wx, wy + wh * 0.28, ww * 0.64, Math.max(1, u * 0.004));
+          }
+        }
+      }
+      if (detail) {
+        // brick courses
+        ctx.fillStyle = rgba(0, 0, 0, 0.10);
+        for (var y = 8; y < base; y += Math.max(5, u * 0.012)) {
+          rect(x0 - panB, y, w, 1);
+        }
+      }
+    }
+    if (lane === 'contax') {
+      facade(-W * 0.06, W * 0.34, '#a8763e', '#5f3d1e', true);
+      facade(W * 0.66, W * 0.42, '#96683a', '#54371c', true);
+    } else if (lane === 'nikon') {
+      facade(-W * 0.06, W * 0.34, '#1c1c1c', '#e8e8e8', false);
+      facade(W * 0.66, W * 0.42, '#262626', '#dedede', false);
+    } else {
+      facade(-W * 0.06, W * 0.34, '#4a4a4a', '#9a9a9a', false);
+      facade(W * 0.66, W * 0.42, '#555555', '#8f8f8f', false);
+    }
+
+    // corner storefront, center, with awning and big glass
+    var sx = W * 0.28 - panB, sw = W * 0.38;
+    if (lane === 'contax') {
+      ctx.fillStyle = '#7c4f26'; rect(sx, H * 0.10, sw, base - H * 0.10);
+      ctx.fillStyle = '#3d2712'; rect(sx + sw * 0.08, H * 0.20, sw * 0.84, H * 0.30);
+      // awning stripes
+      for (var i = 0; i < 8; i++) {
+        ctx.fillStyle = i % 2 ? '#c96f2e' : '#f4e2c0';
+        rect(sx + i * sw / 8, H * 0.13, sw / 8, H * 0.055);
+      }
+    } else if (lane === 'nikon') {
+      ctx.fillStyle = '#101010'; rect(sx, H * 0.10, sw, base - H * 0.10);
+      ctx.fillStyle = '#f2f2f2'; rect(sx + sw * 0.08, H * 0.20, sw * 0.84, H * 0.30);
+      for (var j = 0; j < 8; j++) {
+        ctx.fillStyle = j % 2 ? '#000000' : '#ffffff';
+        rect(sx + j * sw / 8, H * 0.13, sw / 8, H * 0.055);
+      }
+    } else {
+      ctx.fillStyle = '#333333'; rect(sx, H * 0.10, sw, base - H * 0.10);
+      ctx.fillStyle = '#b5b5b5'; rect(sx + sw * 0.08, H * 0.20, sw * 0.84, H * 0.30);
+      for (var m = 0; m < 8; m++) {
+        ctx.fillStyle = m % 2 ? '#6a6a6a' : '#cfcfcf';
+        rect(sx + m * sw / 8, H * 0.13, sw / 8, H * 0.055);
+      }
+    }
+    // storefront interior: mullions, transom, shelves behind the glass
+    var gx = sx + sw * 0.08, gw = sw * 0.84, gy = H * 0.20, gh = H * 0.30;
+    var inner = lane === 'contax' ? 'rgba(61,39,18,0.55)' : lane === 'nikon' ? 'rgba(0,0,0,0.85)' : 'rgba(0,0,0,0.22)';
+    ctx.fillStyle = inner;
+    for (var v = 1; v < 4; v++) rect(gx + gw * v / 4 - Math.max(1, u * 0.003), gy, Math.max(2, u * 0.006), gh);
+    rect(gx, gy + gh * 0.30, gw, Math.max(2, u * 0.005));
+    // shelf lines and a hanging sign, seen through the glass
+    ctx.fillStyle = lane === 'contax' ? 'rgba(61,39,18,0.4)' : lane === 'nikon' ? 'rgba(0,0,0,0.6)' : 'rgba(0,0,0,0.16)';
+    rect(gx + gw * 0.10, gy + gh * 0.55, gw * 0.30, Math.max(2, u * 0.006));
+    rect(gx + gw * 0.58, gy + gh * 0.68, gw * 0.30, Math.max(2, u * 0.006));
+    rect(gx + gw * 0.42, gy + gh * 0.12, gw * 0.16, gh * 0.14);
+    if (lane === 'contax') {
+      // Contax keeps the finest verticals in the glass reflections
+      ctx.fillStyle = rgba(255, 230, 170, 0.28);
+      for (var k2 = 0; k2 < 5; k2++) rect(sx + sw * (0.14 + k2 * 0.15), H * 0.20, Math.max(2, u * 0.006), H * 0.30);
+    }
+  }
+
+  function drawStreet(lane, t) {
+    var u = Math.min(W, H);
+    var panS = state.pan * 0.6;
+    // sidewalk
+    ctx.fillStyle = lane === 'contax' ? '#c99a5e' : lane === 'nikon' ? '#3a3a3a' : '#7d7d7d';
+    rect(0, H * 0.62, W, H * 0.16);
+    // sidewalk joints
+    ctx.fillStyle = lane === 'contax' ? rgba(90, 55, 20, 0.35) : rgba(0, 0, 0, 0.25);
+    for (var x = -((panS % (W * 0.12)) + W * 0.12); x < W; x += W * 0.12) {
+      rect(x, H * 0.62, Math.max(1, u * 0.004), H * 0.16);
+    }
+    // street
+    ctx.fillStyle = lane === 'contax' ? '#5e4630' : lane === 'nikon' ? '#141414' : '#2e2e2e';
+    rect(0, H * 0.78, W, H * 0.11);
+    // crosswalk stripes, diagonal
+    ctx.fillStyle = lane === 'contax' ? rgba(244, 226, 192, 0.85) : lane === 'nikon' ? '#ffffff' : '#c9c9c9';
+    var off = (state.pan % (W * 0.09));
+    for (var s = -1; s < 14; s++) {
+      var bx = s * W * 0.09 + off;
+      ctx.beginPath();
+      ctx.moveTo(bx, H * 0.795);
+      ctx.lineTo(bx + W * 0.035, H * 0.795);
+      ctx.lineTo(bx + W * 0.015, H * 0.875);
+      ctx.lineTo(bx - W * 0.02, H * 0.875);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function drawLamp(lane, t) {
+    var u = Math.min(W, H);
+    var lx = (LAMP_X * W - state.pan * 0.6);
+    var top = H * 0.16, base = H * 0.78;
+    ctx.fillStyle = lane === 'contax' ? '#2e1d0e' : '#111111';
+    rect(lx - u * 0.006, top, u * 0.012, base - top);
+    // lamp head
+    ctx.beginPath();
+    ctx.moveTo(lx - u * 0.03, top);
+    ctx.lineTo(lx + u * 0.03, top);
+    ctx.lineTo(lx + u * 0.018, top - u * 0.018);
+    ctx.lineTo(lx - u * 0.018, top - u * 0.018);
+    ctx.closePath();
+    ctx.fill();
+    if (lane === 'contax') {
+      // long golden-hour shadow from the lamp
+      ctx.fillStyle = rgba(60, 35, 10, 0.30);
+      ctx.beginPath();
+      ctx.moveTo(lx, base);
+      ctx.lineTo(lx - W * 0.30, H * 0.89);
+      ctx.lineTo(lx - W * 0.26, H * 0.89);
+      ctx.lineTo(lx + u * 0.012, base);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function drawHydrant(lane, t) {
+    var u = Math.min(W, H);
+    var hx = HYDRANT_X * W - state.pan * 0.8;
+    var hy = H * 0.775; // sits on the walk, same line as the figures
+    ctx.fillStyle = lane === 'contax' ? '#b3402a' : lane === 'nikon' ? '#8a8a8a' : '#6a6a6a';
+    rect(hx - u * 0.010, hy - u * 0.042, u * 0.020, u * 0.042);
+    ctx.beginPath();
+    ctx.moveTo(hx - u * 0.010, hy - u * 0.042);
+    ctx.arc(hx, hy - u * 0.042, u * 0.010, 3.1416, 0);
+    ctx.fill();
+  }
+
+  function drawFigure(f, lane, t) {
+    var u = Math.min(W, H);
+    var fx = figureX(f) * W - state.pan * 0.9;
+    // depth sets the standing line: further figures stand higher on the walk
+    var groundY = H * 0.775 - (1 - f.z) * H * 0.05;
+    var hgt = u * 0.16 * f.z;
+    var facing = figureFacing(f);
+    var bob = Math.sin(t * 1.4 + f.bob) * u * 0.003;
+    var top = groundY - hgt + bob;
+    var cw = hgt * 0.30; // coat half-width
+    var skin = lane === 'contax' ? '#c98d5f' : (lane === 'nikon' ? '#f0f0f0' : '#c4c4c4');
+    var coat = lane === 'contax' ? 'rgb(' + f.warm + ',' + Math.round(f.warm * 0.62) + ',' + Math.round(f.warm * 0.4) + ')' : gray(f.tone, 1);
+    var dark = lane === 'contax' ? '#2a1a0c' : '#0d0d0d';
+
+    // long shadow, Contax only
+    if (lane === 'contax') {
+      ctx.fillStyle = rgba(60, 35, 10, 0.32);
+      ctx.beginPath();
+      ctx.moveTo(fx - cw * 0.7, groundY);
+      ctx.lineTo(fx - cw * 0.7 - hgt * P.shadowLen * 0.55, groundY + hgt * 0.28);
+      ctx.lineTo(fx + cw * 0.7 - hgt * P.shadowLen * 0.55, groundY + hgt * 0.28);
+      ctx.lineTo(fx + cw * 0.7, groundY);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      // flat contact shadow: a squashed ellipse, not a disc
+      ctx.fillStyle = rgba(0, 0, 0, 0.30);
+      ctx.save();
+      ctx.translate(fx, groundY);
+      ctx.scale(1.7, 0.32);
+      ctx.beginPath();
+      ctx.moveTo(cw * 1.1, 0);
+      ctx.arc(0, 0, cw * 1.1, 0, 6.2832);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // legs
+    ctx.fillStyle = dark;
+    var step = Math.sin(t * 2.2 + f.walk) * hgt * 0.03;
+    rect(fx - cw * 0.55 + step, groundY - hgt * 0.34, cw * 0.32, hgt * 0.34);
+    rect(fx + cw * 0.23 - step, groundY - hgt * 0.34, cw * 0.32, hgt * 0.34);
+    // coat
+    ctx.fillStyle = coat;
+    ctx.beginPath();
+    ctx.moveTo(fx - cw, groundY - hgt * 0.34);
+    ctx.lineTo(fx - cw * 0.72, top + hgt * 0.26);
+    ctx.lineTo(fx + cw * 0.72, top + hgt * 0.26);
+    ctx.lineTo(fx + cw, groundY - hgt * 0.34);
+    ctx.closePath();
+    ctx.fill();
+    if (lane === 'contax' || lane === 'nikon') {
+      // crisp outline: the sharp lanes keep an edge
+      ctx.strokeStyle = lane === 'contax' ? rgba(30, 18, 8, 0.55) : rgba(0, 0, 0, 0.7);
+      ctx.lineWidth = Math.max(1, u * 0.003);
+      ctx.stroke();
+    }
+    // arms
+    ctx.fillStyle = coat;
+    rect(fx - cw * 1.05, top + hgt * 0.30, cw * 0.28, hgt * 0.30);
+    rect(fx + cw * 0.77, top + hgt * 0.30, cw * 0.28, hgt * 0.30);
+    // elder cane
+    if (f.kind === 'elder') {
+      ctx.fillStyle = dark;
+      rect(fx + cw * 1.15, top + hgt * 0.45, Math.max(1, u * 0.003), hgt * 0.55);
+    }
+    // head
+    var hr = hgt * 0.115;
+    var hy = top + hgt * 0.13;
+    if (facing) {
+      ctx.fillStyle = skin;
+      ctx.beginPath(); ctx.moveTo(fx + hr, hy); ctx.arc(fx, hy, hr, 0, 6.2832); ctx.fill();
+      ctx.fillStyle = dark;
+      ctx.beginPath(); ctx.moveTo(fx - hr * 0.38 + 1.2, hy - hr * 0.1); ctx.arc(fx - hr * 0.38, hy - hr * 0.1, 1.2, 0, 6.2832); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(fx + hr * 0.38 + 1.2, hy - hr * 0.1); ctx.arc(fx + hr * 0.38, hy - hr * 0.1, 1.2, 0, 6.2832); ctx.fill();
+    } else {
+      // turned away: back of the head, hair, no face
+      ctx.fillStyle = dark;
+      ctx.beginPath(); ctx.moveTo(fx + hr, hy); ctx.arc(fx, hy, hr, 0, 6.2832); ctx.fill();
+      ctx.fillStyle = coat;
+      rect(fx - hr * 0.9, hy + hr * 0.55, hr * 1.8, hr * 0.5);
+    }
+    // kid cap
+    if (f.kind === 'kid') {
+      ctx.fillStyle = lane === 'contax' ? '#274b63' : dark;
+      ctx.beginPath(); ctx.moveTo(fx + hr, hy - hr * 0.35); ctx.arc(fx, hy - hr * 0.35, hr, 3.1416, 0); ctx.fill();
+      rect(fx - hr, hy - hr * 0.45, hr * 2, hr * 0.28);
+    }
+  }
+
+  function drawFlare(lane, t) {
+    if (lane !== 'contax') return;
+    var u = Math.min(W, H);
+    var rnd = mulberry32((SEED + 55) >>> 0);
+    for (var i = 0; i < 6; i++) {
+      var fx = W * (0.86 - i * 0.11), fy = H * (0.10 + i * 0.055);
+      var r = u * (0.012 + rnd() * 0.03);
+      var a = (0.16 - i * 0.02) * P.flare;
+      var g = ctx.createRadialGradient(fx, fy, 1, fx, fy, r);
+      g.addColorStop(0, rgba(255, 220, 150, a));
+      g.addColorStop(1, rgba(255, 220, 150, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.moveTo(fx + r, fy); ctx.arc(fx, fy, r, 0, 6.2832); ctx.fill();
+    }
+  }
+
+  // ---------- film strip: the accumulated frames ----------
+  function drawStrip(lane, t) {
+    var u = Math.min(W, H);
+    var sy = H * 0.89, sh = H * 0.11;
+    ctx.fillStyle = '#0c0c0c';
+    rect(0, sy, W, sh);
+    // sprocket holes
+    ctx.fillStyle = '#2c2c2c';
+    for (var x = W * 0.02; x < W; x += W * 0.045) {
+      rect(x, sy + sh * 0.12, W * 0.014, sh * 0.16);
+      rect(x, sy + sh * 0.72, W * 0.014, sh * 0.16);
+    }
+    var fw = Math.min(W * 0.085, sh * 0.62);
+    var fh = sh * 0.62;
+    var fx0 = W * 0.03;
+    var shown = state.frames.slice(-8);
+    for (var i = 0; i < shown.length; i++) {
+      var fr = shown[i];
+      var fx = fx0 + i * (fw + W * 0.012);
+      var fy = sy + sh * 0.19;
+      if (fr.camera === 'contax') {
+        ctx.fillStyle = '#e8a34e';
+      } else if (fr.camera === 'nikon') {
+        ctx.fillStyle = '#e8e8e8';
+      } else {
+        ctx.fillStyle = '#9a9a9a';
+      }
+      rect(fx, fy, fw, fh);
+      // tiny figures in the mini frame
+      ctx.fillStyle = fr.camera === 'contax' ? '#5f3d1e' : '#222222';
+      var mrnd = mulberry32((SEED + fr.n * 97) >>> 0);
+      for (var k = 0; k < 3; k++) {
+        var mx = fx + fw * (0.2 + mrnd() * 0.6);
+        rect(mx, fy + fh * 0.45, fw * 0.07, fh * 0.5);
+        ctx.beginPath(); ctx.moveTo(mx + fw * 0.035 + 1.5, fy + fh * 0.38); ctx.arc(mx + fw * 0.035, fy + fh * 0.38, 1.5, 0, 6.2832); ctx.fill();
+      }
+      ctx.fillStyle = '#0c0c0c';
+      ctx.font = '500 ' + Math.max(8, Math.round(u * 0.014)) + 'px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillText(String(fr.n), fx + 2, fy + fh - 2);
+    }
+    // frame count, right side of the strip
+    ctx.fillStyle = 'rgba(230,230,230,0.75)';
+    ctx.font = '500 ' + Math.max(10, Math.round(u * 0.018)) + 'px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(state.frames.length + ' frames', W - W * 0.03, sy + sh * 0.55);
+    ctx.textAlign = 'left';
+  }
+
+  // ---------- caption plate (895-899 convention) ----------
+  function drawPlate() {
+    var u = Math.min(W, H);
+    var fs = Math.max(11, Math.round(u * 0.020));
+    ctx.font = '500 ' + fs + 'px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textBaseline = 'alphabetic';
+    var x = Math.round(W * 0.045);
+    var y = Math.round(H * 0.048);
+    // scrim: the plate sits over bright windows in the Nikon lane
+    var sw = ctx.measureText('No.917 – Canon P / Nikon F5').width + 16;
+    ctx.fillStyle = rgba(10, 8, 5, 0.28);
+    rect(x - 8, y - fs - 4, sw, fs * 3.4 + 12);
+    ctx.fillStyle = rgba(10, 8, 5, 0.32);
+    ctx.fillText('No.917 – Canon P / Nikon F5', x, y + 1);
+    ctx.fillText('2004 · 07 · 16', x, y + fs * 1.45 + 1);
+    ctx.fillText('Drag to move, tap to fire', x, y + fs * 2.9 + 1);
+    ctx.fillStyle = rgba(255, 252, 244, 0.78);
+    ctx.fillText('No.917 – Canon P / Nikon F5', x, y);
+    ctx.fillText('2004 · 07 · 16', x, y + fs * 1.45);
+    ctx.fillStyle = rgba(255, 252, 244, 0.6);
+    ctx.fillText('Drag to move, tap to fire', x, y + fs * 2.9);
+  }
+
+  // ---------- camera credit, bottom right of the frame area ----------
+  var CREDIT_RECT = { x: 0, y: 0, w: 0, h: 0 };
+  function drawCredit() {
+    var u = Math.min(W, H);
+    var fs = Math.max(11, Math.round(u * 0.020));
+    ctx.font = '500 ' + fs + 'px ui-monospace, Menlo, Consolas, monospace';
+    var cam = CAMERAS[state.camera];
+    var mood = state.wariness === 0 ? 'calm' : state.wariness === 1 ? 'wary' : state.wariness === 2 ? 'leaving' : 'gone';
+    var line1 = cam.tag + ' · ' + mood;
+    var line2 = state.camera === 'contax' && state.contaxUsed
+      ? 'contax spent, next round'
+      : 'tap name to change camera';
+    var w1 = ctx.measureText(line1).width;
+    var w2 = ctx.measureText(line2).width;
+    var w = Math.max(w1, w2);
+    var x = W - Math.round(W * 0.045) - w;
+    var y = Math.round(H * 0.86);
+    CREDIT_RECT = { x: x - 6, y: y - fs - 4, w: w + 12, h: fs * 2.6 + 8 };
+    // scrim: the credit sits over crosswalk stripes and the lamp on phones
+    ctx.fillStyle = rgba(10, 8, 5, 0.35);
+    rect(CREDIT_RECT.x, CREDIT_RECT.y, CREDIT_RECT.w, CREDIT_RECT.h);
+    ctx.fillStyle = rgba(10, 8, 5, 0.30);
+    ctx.fillText(line1, x, y + 1);
+    ctx.fillStyle = cam.tag === '#contaxg2' ? rgba(255, 214, 140, 0.9) : rgba(255, 252, 244, 0.85);
+    ctx.fillText(line1, x, y);
+    ctx.fillStyle = rgba(255, 252, 244, 0.55);
+    ctx.font = '500 ' + Math.max(9, Math.round(fs * 0.8)) + 'px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText(line2, x, y + fs * 1.45);
+  }
+
+  // ---------- main draw ----------
+  function draw(t) {
+    lastT = t;
+    if (W === 0 || H === 0) return;
+    // pin the canvas element in draw()
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.globalAlpha = 1;
+    var lane = state.goldenHold > 0 ? 'contax' : state.camera;
+    // page ground takes the piece's own background
+    ctx.fillStyle = lane === 'contax' ? '#e8a34e' : '#1a1a1a';
+    rect(0, 0, W, H);
+    drawSky(lane, t);
+    drawBuildings(lane, t);
+    drawStreet(lane, t);
+    drawLamp(lane, t);
+    drawHydrant(lane, t);
+    for (var i = 0; i < FIGURES.length; i++) drawFigure(FIGURES[i], lane, t);
+    drawFlare(lane, t);
+    // grain per lane
+    var grnd = mulberry32((SEED * 7 + state.shot * 131 + (lane === 'contax' ? 5 : lane === 'nikon' ? 3 : 1)) >>> 0);
+    if (lane === 'canon') grain(P.grainCanon, 1.6, 0.09, grnd);
+    else if (lane === 'nikon') grain(P.grainNikon, 1.8, 0.08, grnd);
+    else grain(P.grainContax, 1.1, 0.05, grnd);
+    // F5 shutter-flash white, decaying one step per draw
+    if (state.flash > 0) {
+      ctx.fillStyle = gray(255, Math.round(state.flash * 0.85 * 10000) / 10000);
+      rect(0, 0, W, H);
+      state.flash = Math.max(0, state.flash - 0.045);
+    }
+    drawStrip(lane, t);
+    drawCredit();
+    drawPlate();
+  }
+
+  // ---------- interaction: drag to move, tap to fire ----------
+  var pDown = null, pMoved = false;
+  function pos(e) {
+    var r = { x: 0, y: 0 };
+    if (e.clientX !== undefined) { r.x = e.clientX; r.y = e.clientY; }
+    else if (e.touches && e.touches[0]) { r.x = e.touches[0].clientX; r.y = e.touches[0].clientY; }
+    return r;
+  }
+  function onDown(e) {
+    var p = pos(e);
+    pDown = { x: p.x, y: p.y, pan: state.panTarget };
+    pMoved = false;
+    if (e.preventDefault) e.preventDefault();
+  }
+  function onMove(e) {
+    if (!pDown) return;
+    var p = pos(e);
+    var dx = p.x - pDown.x;
+    if (Math.abs(dx) > 6) pMoved = true;
+    state.panTarget = Math.max(-W * 0.30, Math.min(W * 0.30, pDown.pan + dx));
+  }
+  function onUp(e) {
+    if (!pDown) return;
+    var p = pos(e);
+    if (!pMoved && Math.abs(p.x - pDown.x) < 8 && Math.abs(p.y - pDown.y) < 8) {
+      // tap: on the credit, switch camera; elsewhere, fire the shutter
+      if (p.x >= CREDIT_RECT.x && p.x <= CREDIT_RECT.x + CREDIT_RECT.w &&
+          p.y >= CREDIT_RECT.y && p.y <= CREDIT_RECT.y + CREDIT_RECT.h) {
+        var idx = CAM_ORDER.indexOf(state.camera);
+        for (var k = 1; k <= 3; k++) {
+          var next = CAM_ORDER[(idx + k) % 3];
+          if (next === 'contax' && state.contaxUsed) continue;
+          selectCamera(next);
+          break;
+        }
+      } else {
+        shutter();
+      }
+    }
+    pDown = null;
+  }
+  canvas.addEventListener('pointerdown', onDown);
+  canvas.addEventListener('pointermove', onMove);
+  canvas.addEventListener('pointerup', onUp);
+  canvas.addEventListener('pointercancel', onUp);
+
+  // boot: frame one, synchronously, at fixed phase
+  resize();
+  draw(0);
+
+  var reduced = false;
+  try { reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+  var start = null;
+  function loop(ts) {
+    if (start === null) start = ts;
+    var t = ((ts - start) / 1000) % 60;
+    if (t < 0) t += 60;
+    // ease pan toward target
+    state.pan += (state.panTarget - state.pan) * 0.12;
+    // golden hold counts down, then the round turns over
+    if (state.goldenHold > 0) {
+      state.goldenHold -= 1 / 60;
+      if (state.goldenHold <= 0) nextRound();
+    }
+    draw(reduced ? 0 : t);
+    requestAnimationFrame(loop);
+  }
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(loop);
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', resize);
+  }
+  window.addEventListener('resize', resize);
+
+  // QA hook: lets the house renderer sample states and read measurements.
+  window.__qa = {
+    drawAt: function (t) { draw(t); },
+    state: function () {
+      return {
+        camera: state.camera, wariness: state.wariness,
+        figures: visibleFigures(), turned: turnedFigures(),
+        frames: state.frames.length,
+        canonFrames: state.frames.filter(function (f) { return f.camera === 'canon'; }).length,
+        contaxUsed: state.contaxUsed, round: state.round, shot: state.shot
+      };
+    },
+    fire: function () { return shutter(); },
+    setCamera: function (name) { selectCamera(name); },
+    cycleCamera: function () {
+      var idx = CAM_ORDER.indexOf(state.camera);
+      for (var k = 1; k <= 3; k++) {
+        var next = CAM_ORDER[(idx + k) % 3];
+        if (next === 'contax' && state.contaxUsed) continue;
+        selectCamera(next); return next;
+      }
+      return state.camera;
+    },
+    finishRound: function () { if (state.goldenHold > 0) { state.goldenHold = 0; nextRound(); } },
+    reset: function () { resetRound(0); draw(0); },
+    creditRect: function () { return CREDIT_RECT; },
+    isPhone: isPhone
+  };
+})();
+</script>
+</body>
+</html>
