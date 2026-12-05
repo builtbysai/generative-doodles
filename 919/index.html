@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>No.919 - The Same Street, Every Day</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #333331; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="piece"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  // ---------- seed ----------
+  function parseSeed() {
+    var m = /[?&]seed=([^&]*)/.exec(location.search || '');
+    if (m) {
+      var n = parseInt(decodeURIComponent(m[1]), 10);
+      if (isFinite(n)) return n >>> 0;
+    }
+    return 919;
+  }
+  var SEED = parseSeed();
+
+  // Optional deep-link into the piece's own time, in seconds (for QA and
+  // the poster render). Defaults to 0: the fixed first-frame phase.
+  function parseT0() {
+    var m = /[?&]t=([^&]*)/.exec(location.search || '');
+    if (m) {
+      var n = parseFloat(decodeURIComponent(m[1]));
+      if (isFinite(n) && n >= 0 && n <= 3600) return n;
+    }
+    return 0;
+  }
+  var T0 = parseT0();
+
+  // ---------- PRNG ----------
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function rgba(r, g, b, a) {
+    var ar = Math.round(a * 10000) / 10000;
+    if (ar < 0) ar = 0; if (ar > 1) ar = 1;
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + ar + ')';
+  }
+
+  function grey(v) {
+    var g = Math.round(v);
+    return 'rgb(' + g + ',' + g + ',' + g + ')';
+  }
+
+  // ---------- variants (build as experiment) ----------
+  // crowd = crowd speed in window-widths per second; slow is exactly
+  // crowd * 0.25 in every variant (the 75% slower rule is not a knob).
+  // day = seconds per day; ghosts = motion-blur ghosts per crowd figure;
+  // interval = seconds between crowd spawn times; grade = light-grade strength.
+  var VARIANTS = {
+    1: { crowd: 0.190, day: 20, ghosts: 3, interval: 1.05, grade: 1.00 },
+    2: { crowd: 0.150, day: 30, ghosts: 5, interval: 1.0, grade: 1.25 },
+    3: { crowd: 0.240, day: 16, ghosts: 2, interval: 1.7, grade: 0.80 }
+  };
+  var VARIANT = 1;
+  var V = VARIANTS[VARIANT];
+  var SLOW = V.crowd * 0.25; // exactly one quarter of crowd speed
+  var DAY_LEN = V.day;
+  var SPAN = 1.12; // crossing span in window-widths, -0.06 to 1.06
+  var CROWD_CROSS = SPAN / V.crowd; // seconds for one crowd crossing
+  var SLOW_CROSS = SPAN / SLOW;     // seconds for one slow crossing
+  var SLOW_PAUSE = 6;               // seconds off-screen between crossings
+  var SLOW_CYCLE = SLOW_CROSS + SLOW_PAUSE;
+
+  // ---------- palette: street B&W, asphalt grey, one warm highlight ----------
+  var ASPHALT = '#3a3a38';
+  var GROUND = '#333331';
+
+  // ---------- canvas ----------
+  var canvas = document.getElementById('piece');
+  var ctx = canvas.getContext('2d');
+  var W = 0, H = 0, DPR = 1, lastT = 0;
+
+  function isPhone() {
+    var sw = window.screen ? window.screen.width : 0;
+    var sh = window.screen ? window.screen.height : 0;
+    var mn = Math.min(sw, sh);
+    if (mn > 0 && mn < 700) return true;
+    var w = window.innerWidth || 0, h = window.innerHeight || 0;
+    return w > 0 && h > w * 1.15;
+  }
+
+  // Layout, recomputed on resize. The plate is locked: sky, two facades,
+  // sidewalk, street, crosswalk. Nothing ever pans.
+  var L = {};
+  function resize() {
+    var vv = window.visualViewport;
+    var w = vv ? vv.width : window.innerWidth;
+    var h = vv ? vv.height : window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(w * DPR);
+    canvas.height = Math.round(h * DPR);
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    W = w; H = h;
+    var u = Math.min(W, H);
+    L.u = u;
+    L.skyH = H * 0.10;
+    L.horizon = H * 0.46;
+    L.walkH = H * 0.54;
+    L.seam = W * 0.50; // corner where the two facades meet
+    L.cwTop = H * 0.62; // crosswalk band
+    L.cwBot = H * 0.94;
+    L.cwLeft = W * 0.06;
+    L.cwRight = W * 0.94;
+    L.bars = 6;
+    layoutFacades();
+    draw(lastT);
+  }
+
+  // Facade detail is a pure function of SEED: window grids, awning, doors.
+  var FACADE = null;
+  function layoutFacades() {
+    if (FACADE) return;
+    var rnd = mulberry32((SEED ^ 0x51ab) >>> 0);
+    function windows(x0, x1, y0, y1, cols, rows) {
+      var out = [];
+      var i, j;
+      for (i = 0; i < cols; i++) {
+        for (j = 0; j < rows; j++) {
+          out.push({
+            x: x0 + (i + 0.5) * (x1 - x0) / cols,
+            y: y0 + (j + 0.5) * (y1 - y0) / rows,
+            lit: rnd() < 0.22
+          });
+        }
+      }
+      return out;
+    }
+    FACADE = {
+      left: windows(0.03, 0.44, 0.13, 0.36, 4, 3),
+      right: windows(0.56, 0.97, 0.13, 0.36, 4, 3),
+      awning: rnd(),
+      doorX: 0.58 + rnd() * 0.06
+    };
+  }
+
+  // ---------- time: day, season, weather, time of day ----------
+  function dayIndex(t) { return Math.floor(t / DAY_LEN); }
+  function seasonAt(t) { return Math.floor(dayIndex(t) / 2) % 4; } // 0 spring 1 summer 2 autumn 3 winter
+  function weatherAt(t) {
+    // 0 clear, 1 overcast, 2 rain; deterministic per day
+    var r = mulberry32((SEED * 31 + dayIndex(t) * 7919 + 5) >>> 0)();
+    return r < 0.60 ? 0 : (r < 0.85 ? 1 : 2);
+  }
+  function dayFrac(t) { return (t % DAY_LEN) / DAY_LEN; } // 0 dawn, 0.5 noon, 1 dusk
+  function sunElev(t) { return Math.sin(Math.PI * dayFrac(t)); } // 0 at dawn/dusk, 1 at noon
+
+  // ---------- pedestrians ----------
+  // Crowd ped k spawns at k * interval + jitter, crosses in CROWD_CROSS
+  // seconds, then is gone. Direction alternates by k. All attributes are
+  // pure functions of (SEED, k), so any time t is reproducible.
+  function pedState(k, t) {
+    var rnd = mulberry32((SEED * 101 + k * 104729 + 13) >>> 0);
+    var spawn = k * V.interval + rnd() * 0.6;
+    var dur = CROWD_CROSS * (0.88 + rnd() * 0.24);
+    var p = (t - spawn) / dur;
+    if (p < 0 || p > 1) return null;
+    var dir = (k % 2 === 0) ? 1 : -1;
+    var x = dir > 0 ? -0.06 + p * SPAN : 1.06 - p * SPAN;
+    var lane = rnd(); // 0 far (high, small) to 1 near (low, large)
+    var y = L.cwTop + 0.08 * (L.cwBot - L.cwTop) + lane * 0.84 * (L.cwBot - L.cwTop);
+    var s = L.u * (0.075 + lane * 0.050) * (0.92 + rnd() * 0.16);
+    return {
+      x: x * W, y: y, s: s, dir: dir, p: p,
+      phase: rnd() * Math.PI * 2,
+      shade: 12 + Math.floor(rnd() * 33),
+      coat: rnd(), // wardrobe varies with season, see drawPerson
+      coatLen: 0.62 + rnd() * 0.10,
+      hat: rnd() < 0.45,
+      umbrella: weatherAt(t) === 2 && rnd() < 0.55
+    };
+  }
+
+  // The slow walker: same direction every day, left to right, one crossing
+  // per day plus a pause off-screen. Appearance changes each crossing.
+  function walkerState(t) {
+    var ct = (t + 0.20 * SLOW_CROSS) % SLOW_CYCLE;
+    var n = Math.floor((t + 0.20 * SLOW_CROSS) / SLOW_CYCLE); // crossing number
+    var rnd = mulberry32((SEED * 7 + n * 2654435761 + 3) >>> 0);
+    var st = {
+      n: n,
+      shade: 12 + Math.floor(rnd() * 22),
+      hatStyle: Math.floor(rnd() * 2), // 0 brim, 1 cap: he always wears a hat
+      coatLen: 0.70 + rnd() * 0.06,
+      scarf: seasonAt(t) === 3
+    };
+    if (ct >= SLOW_CROSS) { st.x = 1.25 * W; st.y = 0; st.s = 0; st.visible = false; return st; }
+    var p = ct / SLOW_CROSS;
+    st.p = p;
+    st.x = (-0.06 + p * SPAN) * W;
+    st.y = L.cwTop + 0.55 * (L.cwBot - L.cwTop);
+    st.s = L.u * 0.135; // clearly the tallest figure on the plate
+    st.phase = p * SLOW_CROSS * 2.2; // slow, deliberate stride
+    st.visible = true;
+    return st;
+  }
+
+  // ---------- figure drawing ----------
+  // x = centre, y = feet, s = height. Silhouette: head, coat, legs.
+  // Legs swing with walk phase; the slow walker swings slowly.
+  // A pale halo pass (drawn first, slightly enlarged) keeps the dark
+  // silhouette legible where it crosses dark asphalt.
+  function drawPerson(x, y, s, o, alpha) {
+    if (alpha === 1) {
+      ctx.save();
+      ctx.translate(x, y - s * 0.5);
+      ctx.scale(1.09, 1.09);
+      ctx.translate(-x, -(y - s * 0.5));
+      drawPersonRaw(x, y, s, o, 0.20, true);
+      ctx.restore();
+    }
+    drawPersonRaw(x, y, s, o, alpha, false);
+  }
+
+  function drawPersonRaw(x, y, s, o, alpha, pale) {
+    var legSwing = Math.sin(o.phase) * s * 0.09;
+    var sh = pale ? 215 : o.shade;
+    ctx.fillStyle = rgba(sh, sh, sh, alpha);
+    // contact shadow
+    ctx.beginPath();
+    ctx.moveTo(x + s * 0.20, y + s * 0.02);
+    ctx.ellipse(x, y + s * 0.02, s * 0.20, s * 0.035, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // legs (visible below the coat hem)
+    ctx.fillRect(x - s * 0.10 + legSwing, y - s * 0.42, s * 0.075, s * 0.42);
+    ctx.fillRect(x + s * 0.03 - legSwing, y - s * 0.42, s * 0.075, s * 0.42);
+    // coat: shoulders at y-0.78s, hem set by coatLen
+    var hem = y - s * 0.78 + s * o.coatLen * 0.62;
+    ctx.beginPath();
+    ctx.moveTo(x - s * 0.15, y - s * 0.78);
+    ctx.lineTo(x + s * 0.15, y - s * 0.78);
+    ctx.lineTo(x + s * 0.18, hem);
+    ctx.lineTo(x - s * 0.18, hem);
+    ctx.closePath();
+    ctx.fill();
+    // head
+    ctx.beginPath();
+    ctx.moveTo(x + s * 0.10, y - s * 0.88);
+    ctx.arc(x, y - s * 0.88, s * 0.10, 0, Math.PI * 2);
+    ctx.fill();
+    // hat
+    if (o.hat && !pale) {
+      ctx.fillRect(x - s * 0.13, y - s * 0.97, s * 0.26, s * 0.03);
+      ctx.fillRect(x - s * 0.07, y - s * 1.04, s * 0.14, s * 0.07);
+    }
+    if (o.scarf && !pale) {
+      ctx.fillStyle = rgba(210, 210, 205, alpha * 0.9);
+      ctx.fillRect(x - s * 0.10, y - s * 0.82, s * 0.20, s * 0.05);
+    }
+    // umbrella in the rain, pale grey so it reads against the asphalt
+    if (o.umbrella && !pale) {
+      ctx.fillStyle = rgba(200, 200, 194, alpha * 0.85);
+      ctx.beginPath();
+      ctx.moveTo(x + s * 0.26, y - s * 1.04);
+      ctx.arc(x, y - s * 1.04, s * 0.26, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = rgba(o.shade, o.shade, o.shade, alpha);
+      ctx.fillRect(x + s * 0.24, y - s * 1.04, s * 0.015, s * 0.30);
+    }
+  }
+
+  // ---------- scene ----------
+  function drawSky(t) {
+    var f = dayFrac(t), e = sunElev(t);
+    // sky lightens toward noon, greys toward dawn and dusk
+    var v = 150 + Math.round(70 * e);
+    ctx.fillStyle = grey(v);
+    ctx.fillRect(0, 0, W, L.skyH + 1);
+    // low sun smudge at the seam when the day is young or old
+    if (f < 0.18 || f > 0.82) {
+      var a = 0.10 * (1 - Math.abs(f - 0.5) * 2);
+      ctx.fillStyle = rgba(220, 190, 150, a * V.grade);
+      ctx.fillRect(L.seam - W * 0.06, 0, W * 0.12, L.skyH);
+    }
+  }
+
+  function drawFacades(t) {
+    var e = sunElev(t);
+    // left facade darker, right facade lighter; both breathe with the sun
+    var lv = 74 + Math.round(26 * e);
+    var rv = 96 + Math.round(30 * e);
+    ctx.fillStyle = grey(lv);
+    ctx.fillRect(0, L.skyH, L.seam, L.horizon - L.skyH);
+    ctx.fillStyle = grey(rv);
+    ctx.fillRect(L.seam, L.skyH, W - L.seam, L.horizon - L.skyH);
+    // corner seam shadow
+    ctx.fillStyle = rgba(20, 20, 20, 0.25);
+    ctx.fillRect(L.seam - 2, L.skyH, 4, L.horizon - L.skyH);
+    // windows
+    var i, wn;
+    for (i = 0; i < FACADE.left.length; i++) {
+      wn = FACADE.left[i];
+      ctx.fillStyle = wn.lit ? grey(150 + Math.round(40 * e)) : rgba(25, 25, 25, 0.55);
+      ctx.fillRect(wn.x * W - L.u * 0.016, wn.y * H - L.u * 0.022, L.u * 0.032, L.u * 0.044);
+    }
+    for (i = 0; i < FACADE.right.length; i++) {
+      wn = FACADE.right[i];
+      ctx.fillStyle = wn.lit ? grey(150 + Math.round(40 * e)) : rgba(25, 25, 25, 0.55);
+      ctx.fillRect(wn.x * W - L.u * 0.016, wn.y * H - L.u * 0.022, L.u * 0.032, L.u * 0.044);
+    }
+    // storefront awning, left facade, striped and mundane
+    var ax = W * 0.05, ay = L.horizon - H * 0.115, aw = W * 0.34, ah = H * 0.045;
+    for (i = 0; i < 8; i++) {
+      ctx.fillStyle = i % 2 ? grey(200) : grey(70);
+      ctx.fillRect(ax + i * aw / 8, ay, aw / 8 + 1, ah);
+    }
+    ctx.fillStyle = rgba(20, 20, 20, 0.6);
+    ctx.fillRect(ax, ay + ah, aw, 2);
+    // storefront glass under the awning
+    ctx.fillStyle = rgba(210, 210, 203, 0.5);
+    ctx.fillRect(ax + aw * 0.08, ay + ah + 3, aw * 0.84, L.horizon - (ay + ah) - 6);
+    ctx.fillStyle = rgba(25, 25, 25, 0.7);
+    ctx.fillRect(ax + aw * 0.48, ay + ah + 3, 3, L.horizon - (ay + ah) - 6);
+    // door, right facade
+    var dx = FACADE.doorX * W;
+    ctx.fillStyle = rgba(25, 25, 25, 0.75);
+    ctx.fillRect(dx, L.horizon - H * 0.13, W * 0.055, H * 0.13);
+    // THE one sunlit highlight: a single warm shaft raking the corner
+    // where the two facades meet. It tracks the sun across the day and
+    // fades in cloud and rain.
+    var w = weatherAt(t);
+    var hi = (0.10 + 0.38 * e) * V.grade;
+    if (w === 1) hi *= 0.45;
+    if (w === 2) hi *= 0.25;
+    if (seasonAt(t) === 3) hi *= 0.7;
+    var hx = L.seam + W * 0.005;
+    ctx.fillStyle = rgba(232, 198, 138, hi);
+    ctx.fillRect(hx, H * 0.13, W * 0.045, L.horizon - H * 0.13);
+    ctx.fillStyle = rgba(232, 198, 138, hi * 0.45);
+    ctx.fillRect(hx + W * 0.045, H * 0.16, W * 0.02, L.horizon - H * 0.16);
+  }
+
+  function drawStreet(t) {
+    // sidewalk
+    ctx.fillStyle = grey(158 + Math.round(20 * sunElev(t)));
+    ctx.fillRect(0, L.horizon, W, L.walkH - L.horizon);
+    ctx.fillStyle = rgba(25, 25, 25, 0.35);
+    ctx.fillRect(0, L.walkH - 2, W, 2);
+    // asphalt
+    ctx.fillStyle = ASPHALT;
+    ctx.fillRect(0, L.walkH, W, H - L.walkH);
+    // asphalt wear: faint darker patches, fixed per seed
+    var rnd = mulberry32((SEED ^ 0x77aa) >>> 0);
+    var i;
+    ctx.fillStyle = rgba(20, 20, 20, 0.12);
+    for (i = 0; i < 7; i++) {
+      ctx.fillRect(rnd() * W, L.walkH + rnd() * (H - L.walkH) * 0.7,
+        W * (0.05 + rnd() * 0.12), H * (0.02 + rnd() * 0.04));
+    }
+    // zebra bars: white, fixed, the one thing that never changes
+    ctx.fillStyle = '#e8e8e2';
+    var barH = (L.cwBot - L.cwTop) / (L.bars * 2 - 1) * 1.0;
+    var step = (L.cwBot - L.cwTop) / L.bars;
+    for (i = 0; i < L.bars; i++) {
+      ctx.fillRect(L.cwLeft, L.cwTop + i * step, L.cwRight - L.cwLeft, step * 0.55);
+    }
+    // lamppost, right, rooted on the sidewalk
+    var lx = W * 0.90;
+    ctx.fillStyle = '#1c1c1a';
+    ctx.fillRect(lx, L.horizon - H * 0.24, Math.max(2, W * 0.006), H * 0.24 + (L.walkH - L.horizon));
+    ctx.fillRect(lx - W * 0.03, L.horizon - H * 0.24, W * 0.036, Math.max(2, H * 0.008));
+    ctx.fillStyle = grey(215);
+    ctx.beginPath();
+    ctx.moveTo(lx - W * 0.028 + L.u * 0.012, L.horizon - H * 0.235);
+    ctx.arc(lx - W * 0.028, L.horizon - H * 0.235, L.u * 0.012, 0, Math.PI * 2);
+    ctx.fill();
+    // hydrant, left, on the sidewalk
+    var hx = W * 0.10, hy = L.walkH;
+    ctx.fillStyle = '#262624';
+    ctx.fillRect(hx - W * 0.012, hy - H * 0.045, W * 0.024, H * 0.045);
+    ctx.beginPath();
+    ctx.moveTo(hx + W * 0.014, hy - H * 0.045);
+    ctx.arc(hx, hy - H * 0.045, W * 0.014, 0, Math.PI);
+    ctx.fill();
+    // trash can, right of the door
+    var tx = W * 0.72;
+    ctx.fillStyle = '#222220';
+    ctx.fillRect(tx, L.walkH - H * 0.035, W * 0.03, H * 0.035);
+    ctx.fillRect(tx - 2, L.walkH - H * 0.038, W * 0.03 + 4, 3);
+  }
+
+  function drawRain(t) {
+    if (weatherAt(t) !== 2) return;
+    var rnd = mulberry32((SEED * 3 + dayIndex(t) * 131 + 11) >>> 0);
+    var i, rx, ry;
+    ctx.strokeStyle = rgba(210, 210, 205, 0.35);
+    ctx.lineWidth = 1;
+    var off = (t * 320) % 40;
+    for (i = 0; i < 90; i++) {
+      rx = rnd() * W;
+      ry = (rnd() * H + off) % H;
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx - 6, ry + 14);
+      ctx.stroke();
+    }
+  }
+
+  function drawGrade(t) {
+    var f = dayFrac(t), e = sunElev(t), w = weatherAt(t), s = seasonAt(t);
+    // time-of-day grade: cool at dawn, bright at noon, warm at dusk
+    if (f < 0.25) {
+      ctx.fillStyle = rgba(110, 125, 150, 0.08 * V.grade);
+      ctx.fillRect(0, 0, W, H);
+    } else if (f > 0.75) {
+      ctx.fillStyle = rgba(210, 165, 110, 0.09 * V.grade);
+      ctx.fillRect(0, 0, W, H);
+    } else {
+      ctx.fillStyle = rgba(255, 255, 255, 0.04 * e * V.grade);
+      ctx.fillRect(0, 0, W, H);
+    }
+    // dusk and dawn darken the plate a little
+    if (e < 0.4) {
+      ctx.fillStyle = rgba(15, 15, 18, (0.10 - e * 0.15) * V.grade);
+      ctx.fillRect(0, 0, W, H);
+    }
+    if (w === 1) {
+      ctx.fillStyle = rgba(90, 90, 95, 0.10 * V.grade);
+      ctx.fillRect(0, 0, W, H);
+    }
+    if (w === 2) {
+      ctx.fillStyle = rgba(70, 72, 78, 0.13 * V.grade);
+      ctx.fillRect(0, 0, W, H);
+    }
+    if (s === 3) { // winter: colder, dimmer
+      ctx.fillStyle = rgba(120, 130, 150, 0.06 * V.grade);
+      ctx.fillRect(0, 0, W, H);
+    }
+    if (s === 1) { // summer: a touch brighter
+      ctx.fillStyle = rgba(255, 255, 255, 0.03 * V.grade);
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  function drawGrain() {
+    var rnd = mulberry32((SEED * 31 + 7) >>> 0);
+    var n, gx, gy;
+    for (n = 0; n < 1400; n++) {
+      gx = rnd() * W;
+      gy = rnd() * H;
+      ctx.fillStyle = rnd() < 0.5 ? rgba(20, 20, 20, 0.03 + rnd() * 0.05)
+                                  : rgba(255, 255, 255, 0.03 + rnd() * 0.05);
+      ctx.fillRect(gx, gy, rnd() < 0.85 ? 1 : 2, rnd() < 0.85 ? 1 : 2);
+    }
+  }
+
+  // ---------- caption ----------
+  function drawPlate() {
+    var u = Math.min(W, H);
+    var fs = Math.max(11, Math.round(u * 0.020));
+    var x = Math.round(W * 0.035);
+    var y = Math.round(H * 0.035) + fs;
+    ctx.font = '500 ' + fs + 'px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textBaseline = 'alphabetic';
+    var l1 = 'No.919 - The Same Street, Every Day';
+    var l2 = '2004 · 07 · 18';
+    var l3 = 'Watch only, the slow walker sets the pace';
+    var tw = Math.max(ctx.measureText(l1).width, ctx.measureText(l2).width,
+      ctx.measureText(l3).width);
+    // scrim so the plate reads over the facade at every hour: it must
+    // cover all three baselines (y, y+1.45fs, y+2.9fs) with a margin.
+    ctx.fillStyle = rgba(15, 15, 15, 0.42);
+    ctx.fillRect(x - 8, y - fs - 8, Math.ceil(tw) + 16, Math.round(fs * 3.9 + 16));
+    ctx.fillStyle = rgba(235, 235, 230, 0.95);
+    ctx.fillText(l1, x, y);
+    ctx.fillText(l2, x, y + fs * 1.45);
+    ctx.fillStyle = rgba(235, 235, 230, 0.75);
+    ctx.fillText(l3, x, y + fs * 2.90);
+  }
+
+  // ---------- draw ----------
+  function draw(t) {
+    lastT = t;
+    if (W === 0 || H === 0) return;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = GROUND;
+    ctx.fillRect(0, 0, W, H);
+
+    drawSky(t);
+    drawFacades(t);
+    drawStreet(t);
+
+    // crowd: every ped whose crossing overlaps t, far lanes first
+    var kMin = Math.floor((t - CROWD_CROSS - 1) / V.interval) - 1;
+    var kMax = Math.ceil((t + 1) / V.interval) + 1;
+    var peds = [], k, st;
+    for (k = kMin; k <= kMax; k++) {
+      st = pedState(k, t);
+      if (st) peds.push(st);
+    }
+    peds.sort(function (a, b) { return a.y - b.y; });
+    for (var i = 0; i < peds.length; i++) {
+      var p = peds[i];
+      // motion blur: ghosts trail behind the direction of travel,
+      // fading fast so they read as blur, not as extra people
+      var g;
+      var ghostA = [0.09, 0.05, 0.025, 0.015, 0.01];
+      for (g = V.ghosts; g >= 1; g--) {
+        var gx = p.x - p.dir * g * p.s * 0.16;
+        drawPerson(gx, p.y, p.s, p, ghostA[g - 1] || 0.01);
+      }
+      drawPerson(p.x, p.y, p.s, p, 1);
+    }
+
+    // the slow walker, drawn sharp, on top of the crowd blur
+    var wk = walkerState(t);
+    if (wk.visible) {
+      var wo = {
+        shade: wk.shade, coat: 0.5, hat: true,
+        umbrella: false, phase: wk.phase, coatLen: wk.coatLen,
+        scarf: wk.scarf
+      };
+      // his own shadow, longer and darker than the crowd's
+      ctx.fillStyle = rgba(15, 15, 15, 0.30);
+      ctx.beginPath();
+      ctx.moveTo(wk.x + wk.s * 0.26, wk.y + wk.s * 0.03);
+      ctx.ellipse(wk.x, wk.y + wk.s * 0.03, wk.s * 0.26, wk.s * 0.04, 0, 0, Math.PI * 2);
+      ctx.fill();
+      drawPerson(wk.x, wk.y, wk.s, wo, 1);
+      // his cane: the one prop that marks the slow walker
+      ctx.strokeStyle = rgba(20, 20, 20, 0.9);
+      ctx.lineWidth = Math.max(1.5, wk.s * 0.018);
+      ctx.beginPath();
+      ctx.moveTo(wk.x + wk.s * 0.17, wk.y - wk.s * 0.48);
+      ctx.lineTo(wk.x + wk.s * 0.24, wk.y);
+      ctx.stroke();
+    }
+
+    drawRain(t);
+    drawGrade(t);
+    drawGrain();
+    drawPlate();
+  }
+
+  // boot: frame one, synchronously, at fixed phase
+  resize();
+  draw(T0);
+
+  // Live loop: the piece clock advances in real time. Reduced-motion
+  // visitors keep the frozen first frame.
+  var reduced = false;
+  try {
+    reduced = window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch (e) { reduced = false; }
+  if (!reduced && typeof requestAnimationFrame === 'function') {
+    var start = null, prevTs = null, clock = T0;
+    (function loop(ts) {
+      if (start === null) { start = ts; prevTs = ts; }
+      var dt = Math.min(0.1, Math.max(0, (ts - prevTs) / 1000));
+      prevTs = ts;
+      clock += dt;
+      draw(clock);
+      requestAnimationFrame(loop);
+    })(0);
+  }
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', resize);
+  }
+  window.addEventListener('resize', resize);
+
+  // QA hook
+  window.__qa = {
+    drawAt: function (t) { draw(((t % 3600) + 3600) % 3600); },
+    crowdSpeed: function () { return V.crowd * W; },
+    slowSpeed: function () { return SLOW * W; },
+    speedRatio: function () { return V.crowd / SLOW; },
+    crowdCross: function () { return CROWD_CROSS; },
+    slowCross: function () { return SLOW_CROSS; },
+    dayLength: function () { return DAY_LEN; },
+    seasonAt: seasonAt,
+    weatherAt: weatherAt,
+    dayIndex: dayIndex,
+    pedState: pedState,
+    walkerState: walkerState,
+    variant: function () { return VARIANT; },
+    isPhone: isPhone
+  };
+})();
+</script>
+</body>
+</html>
