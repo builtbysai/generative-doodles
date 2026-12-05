@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>No.914 – The Timestamp Route</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #D6D6D2; overflow: hidden; height: 100%; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  // ---------- variant switch (build-as-experiment; see process.md) ----------
+  // V1: paper grade, grain 1400. V2: darker pushed grade, grain 2600.
+  // V3: paper grade, hotter parade, stronger edge, grain 2200.
+  var VARIANT = 3;
+
+  // ---------- seeded RNG ----------
+  function mulberry32(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function hashSeed(a, b) {
+    var h = (Math.imul(a | 0, 2654435761) ^ Math.imul(b | 0, 40503)) >>> 0;
+    h ^= h >>> 13; h = Math.imul(h, 0x5bd1e995); h ^= h >>> 15;
+    return h >>> 0;
+  }
+
+  // ---------- base seed (?seed= overrides) ----------
+  var BASE_SEED = 91400;
+  try {
+    var m = (typeof location !== 'undefined' && location.search || '').match(/[?&]seed=(\d+)/);
+    if (m) BASE_SEED = parseInt(m[1], 10) >>> 0;
+  } catch (e) {}
+  // day seed: deterministic from base seed + tap count (day index)
+  function daySeed(d) { return hashSeed(BASE_SEED, d * 7919 + 13); }
+  function isParadeDay(d) { return (daySeed(d) % 5) === 0; }
+
+  // ---------- grade ----------
+  var GRADE = {
+    1: { sky: '#D6D6D2', skyHot: '#DEDEDA', bldg: ['#232323', '#333333', '#2A2A2A'],
+         walk: '#8A8A86', street: '#171717', ink: '#0B0B0B', ink2: '#2A2A2A',
+         win: '#CFCFC8', grain: 1400, edge: 0.05 },
+    2: { sky: '#B9B9B4', skyHot: '#C4C4BE', bldg: ['#141414', '#1E1E1E', '#191919'],
+         walk: '#6E6E6A', street: '#0E0E0E', ink: '#050505', ink2: '#1C1C1C',
+         win: '#B9B9B2', grain: 2600, edge: 0.08 },
+    3: { sky: '#D6D6D2', skyHot: '#E4E4E0', bldg: ['#232323', '#333333', '#2A2A2A'],
+         walk: '#8A8A86', street: '#171717', ink: '#0B0B0B', ink2: '#2A2A2A',
+         win: '#CFCFC8', grain: 2200, edge: 0.07 }
+  }[VARIANT];
+  var SKY = GRADE.sky;
+
+  // ---------- canvas / viewport ----------
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var W = 720, H = 720, DPR = 1, S = 1; // S = min(W,H)/720 scale
+
+  function isPhone() {
+    var sw = 0, sh = 0;
+    if (typeof window !== 'undefined' && window.screen) {
+      sw = window.screen.width || 0; sh = window.screen.height || 0;
+    }
+    var mn = Math.min(sw, sh);
+    if (mn > 0) return mn < 700;
+    return H > W * 1.15;
+  }
+
+  function resize() {
+    var w = 0, h = 0;
+    if (typeof window !== 'undefined' && window.visualViewport) {
+      w = window.visualViewport.width || 0; h = window.visualViewport.height || 0;
+    }
+    if (!w || !h) {
+      w = (typeof window !== 'undefined' && window.innerWidth) || 720;
+      h = (typeof window !== 'undefined' && window.innerHeight) || 720;
+    }
+    W = Math.round(w); H = Math.round(h);
+    DPR = 1;
+    if (typeof window !== 'undefined' && window.devicePixelRatio) {
+      DPR = Math.min(window.devicePixelRatio, 2);
+    }
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    S = Math.min(W, H) / 720;
+  }
+  resize();
+
+  // ---------- route model ----------
+  var SPACING = 560;          // route px between vignettes (x S)
+  var N_VIG = 8;
+  var POOL = ['plaza', 'stand', 'crosswalk', 'elders', 'kids', 'skater', 'cop', 'storefront'];
+  var SPEED = 72;             // route px/s at S=1, the walking band
+  var HORIZON = 0.58;         // horizon as fraction of H
+
+  var dayIndex = 0;
+  var route = null;           // {vigs, buildings, furniture, parade, seed}
+  var routeX = 0;             // route coordinate at screen center
+  var routeEnd = 0;
+  var walking = false;
+  var walkTime = 0;           // accumulates only while walking
+  var fade = 0;               // day-change fade 0..1
+
+  function shuffle(rng, arr) {
+    for (var i = arr.length - 1; i > 0; i--) {
+      var j = Math.floor(rng() * (i + 1));
+      var t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+    }
+    return arr;
+  }
+
+  function buildDay(d) {
+    var seed = daySeed(d);
+    var rng = mulberry32(seed);
+    var parade = isParadeDay(d);
+    var rest = shuffle(rng, POOL.slice());
+    var vigs = ['park'];
+    for (var i = 0; i < N_VIG - 1; i++) vigs.push(rest[i]);
+    if (parade) vigs[4] = 'parade'; // mid-route congestion block
+    // buildings across the route, in building-space (parallax 0.45)
+    var total = (N_VIG - 1) * SPACING * S + W * 0.3;
+    var bLen = total * 0.45;
+    var buildings = [];
+    var bx = -W * 0.5;
+    while (bx < bLen + W * 0.5) {
+      var bw = (120 + rng() * 140) * S;
+      var bh = (0.22 + rng() * 0.28) * H;
+      buildings.push({ x: bx, w: bw, h: bh, tone: Math.floor(rng() * 3),
+        wins: Math.floor(2 + rng() * 4), cols: Math.floor(3 + rng() * 5) });
+      bx += bw + (8 + rng() * 30) * S;
+    }
+    // street furniture in furniture-space (parallax 0.8)
+    var furniture = [];
+    var fLen = total * 0.8;
+    for (var fx = 60 * S; fx < fLen; fx += (180 + rng() * 260) * S) {
+      furniture.push({ x: fx, kind: rng() < 0.5 ? 'lamp' : (rng() < 0.5 ? 'hydrant' : 'box'),
+        depth: 0.78 + rng() * 0.2 });
+    }
+    route = { vigs: vigs, buildings: buildings, furniture: furniture,
+              parade: parade, seed: seed, total: total };
+    routeEnd = total;
+    return route;
+  }
+
+  // figures for one vignette: {dx (route px from vignette center), depth, type, phase}
+  function vignetteFigures(kind, rng) {
+    var f = [];
+    function add(dx, depth, type, phase) {
+      f.push({ dx: dx * S, depth: depth, type: type, phase: phase || 0 });
+    }
+    if (kind === 'park') {
+      add(-300, 0.72, 'tree', 0); add(-60, 0.78, 'tree', 0); add(300, 0.74, 'tree', 0);
+      add(-170, 0.82, 'bench', 0); add(110, 0.78, 'walk', 1.2); add(180, 0.95, 'kid', 0.4);
+    } else if (kind === 'plaza') {
+      add(0, 1.0, 'throw', 0); add(-90, 0.85, 'kid', 2.1); add(110, 0.9, 'kid', 0.9);
+      add(190, 0.75, 'walk', 3.0);
+    } else if (kind === 'stand') {
+      add(0, 0.95, 'stand', 0); add(-105, 1.0, 'vendor', 0); add(90, 1.0, 'walk', 1.7);
+      add(170, 0.8, 'walk', 2.6);
+    } else if (kind === 'crosswalk') {
+      add(0, 1.0, 'front', 0); add(-120, 0.8, 'walk', 0.7); add(130, 0.82, 'walk', 2.2);
+    } else if (kind === 'elders') {
+      add(-25, 1.0, 'walk', 0.3); add(30, 1.0, 'walk', 0.9); add(150, 0.78, 'walk', 1.9);
+    } else if (kind === 'kids') {
+      add(-60, 0.95, 'scaffold', 0); add(-30, 1.0, 'kid', 0.2); add(45, 1.0, 'kid', 1.1);
+      add(160, 0.8, 'walk', 2.4);
+    } else if (kind === 'skater') {
+      add(0, 1.0, 'skater', 0); add(-150, 0.8, 'walk', 1.3); add(140, 0.85, 'walk', 2.8);
+    } else if (kind === 'cop') {
+      add(0, 1.0, 'cop', 0); add(-110, 0.85, 'walk', 0.5); add(120, 0.9, 'kid', 1.6);
+    } else if (kind === 'storefront') {
+      add(0, 0.9, 'store', 0); add(80, 1.0, 'walk', 0.8); add(-140, 0.8, 'walk', 2.0);
+    } else if (kind === 'parade') {
+      add(-260, 0.95, 'banner', 0);
+      for (var i = 0; i < 13; i++) {
+        add(-170 + i * 46 + (rng() - 0.5) * 20, 0.78 + rng() * 0.22,
+            rng() < 0.25 ? 'kid' : 'walk', rng() * 6.28);
+      }
+      add(430, 1.0, 'drum', 0);
+    }
+    return f;
+  }
+
+  // all figures of the current day, with absolute route coords
+  function allFigures() {
+    var out = [];
+    var rng = mulberry32(route.seed ^ 0x51ab);
+    for (var i = 0; i < route.vigs.length; i++) {
+      var cx = i * SPACING * S;
+      var figs = vignetteFigures(route.vigs[i], rng);
+      for (var j = 0; j < figs.length; j++) {
+        figs[j].x = cx + figs[j].dx;
+        figs[j].vig = route.vigs[i];
+        out.push(figs[j]);
+      }
+    }
+    return out;
+  }
+
+  // ---------- grain (static, seeded from base seed) ----------
+  var grain = [];
+  (function buildGrain() {
+    var gr = mulberry32(BASE_SEED ^ 0x9e37);
+    for (var i = 0; i < GRADE.grain; i++) {
+      grain.push({ x: gr(), y: gr(), r: 0.5 + gr() * 1.1,
+        a: 0.05 + gr() * 0.13, w: gr() < 0.22 });
+    }
+  })();
+
+  buildDay(0); // frame one: day 1 staged at the park, routeX 0, still
+
+  // ---------- figure drawing ----------
+  function dot(x, y, r, fill) {
+    ctx.fillStyle = fill;
+    ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  function person(x, feetY, h, type, phase, t) {
+    var ink = GRADE.ink, ink2 = GRADE.ink2;
+    var headR = h * 0.085;
+    var hipY = feetY - h * 0.52;
+    var shY = feetY - h * 0.86;
+    var cx = x;
+    ctx.fillStyle = ink;
+    ctx.strokeStyle = ink;
+    ctx.lineCap = 'round';
+    // legs (stride is a function of route position, so it is deterministic)
+    var swing = 0;
+    if (type === 'walk' || type === 'kid' || type === 'front' || type === 'vendor') {
+      swing = Math.sin((routeX + x) * 0.045 + phase) * h * 0.11;
+    }
+    var legW = h * 0.075;
+    ctx.lineWidth = legW;
+    ctx.beginPath(); ctx.moveTo(cx - h * 0.045, hipY);
+    ctx.lineTo(cx - h * 0.045 + swing, feetY); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + h * 0.045, hipY);
+    ctx.lineTo(cx + h * 0.045 - swing, feetY); ctx.stroke();
+    // torso: tapered quad, wider so the figure reads as a solid silhouette
+    ctx.beginPath();
+    ctx.moveTo(cx - h * 0.10, shY);
+    ctx.lineTo(cx + h * 0.10, shY);
+    ctx.lineTo(cx + h * 0.065, hipY);
+    ctx.lineTo(cx - h * 0.065, hipY);
+    ctx.closePath(); ctx.fill();
+    // head, seated on the shoulders (no floating gap)
+    ctx.beginPath(); ctx.moveTo(cx + headR, shY - headR * 0.95);
+    ctx.arc(cx, shY - headR * 0.95, headR, 0, Math.PI * 2); ctx.fill();
+    // arms
+    ctx.lineWidth = h * 0.04;
+    if (type === 'throw') {
+      // throwing arm raised back, other arm forward
+      ctx.beginPath(); ctx.moveTo(cx - h * 0.06, shY + h * 0.04);
+      ctx.lineTo(cx - h * 0.22, shY - h * 0.16); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx + h * 0.06, shY + h * 0.04);
+      ctx.lineTo(cx + h * 0.16, shY + h * 0.12); ctx.stroke();
+      // snowball arc dots, tight to the throwing hand, only while on screen
+      var sx = cx - h * 0.22, sy = shY - h * 0.16;
+      if (x > -40 && x < W + 40) {
+        for (var b = 0; b < 4; b++) {
+          dot(sx - b * h * 0.07, sy - b * b * h * 0.010 - b * h * 0.015,
+              h * 0.02, 'rgba(235,235,230,0.85)');
+        }
+      }
+    } else if (type === 'front') {
+      ctx.beginPath(); ctx.moveTo(cx - h * 0.07, shY + h * 0.04);
+      ctx.lineTo(cx - h * 0.10, hipY - h * 0.05); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx + h * 0.07, shY + h * 0.04);
+      ctx.lineTo(cx + h * 0.10, hipY - h * 0.05); ctx.stroke();
+      // hoodie pocket line
+      ctx.strokeStyle = ink2; ctx.lineWidth = h * 0.015;
+      ctx.beginPath(); ctx.moveTo(cx - h * 0.05, hipY - h * 0.12);
+      ctx.lineTo(cx + h * 0.05, hipY - h * 0.12); ctx.stroke();
+      ctx.strokeStyle = ink;
+    } else if (type === 'cop') {
+      // cap brim, seated on the head
+      ctx.fillRect(cx - headR * 1.15, shY - headR * 2.0, headR * 2.3, headR * 0.35);
+      ctx.beginPath(); ctx.moveTo(cx - h * 0.07, shY + h * 0.04);
+      ctx.lineTo(cx - h * 0.09, hipY - h * 0.02); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx + h * 0.07, shY + h * 0.04);
+      ctx.lineTo(cx + h * 0.09, hipY - h * 0.02); ctx.stroke();
+    } else if (type === 'skater') {
+      // crouch: lower torso, bent legs, board line
+      ctx.fillStyle = ink;
+      ctx.fillRect(cx - h * 0.16, feetY - h * 0.03, h * 0.34, h * 0.025);
+      ctx.beginPath(); ctx.moveTo(cx - h * 0.05, shY + h * 0.10);
+      ctx.lineTo(cx - h * 0.14, feetY - h * 0.05); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx + h * 0.05, shY + h * 0.10);
+      ctx.lineTo(cx + h * 0.15, feetY - h * 0.05); ctx.stroke();
+    } else {
+      var aSw = Math.sin((routeX + x) * 0.045 + phase + 1.3) * h * 0.05;
+      ctx.beginPath(); ctx.moveTo(cx - h * 0.07, shY + h * 0.04);
+      ctx.lineTo(cx - h * 0.09 + aSw, hipY - h * 0.02); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx + h * 0.07, shY + h * 0.04);
+      ctx.lineTo(cx + h * 0.09 - aSw, hipY - h * 0.02); ctx.stroke();
+    }
+    if (type === 'kid') {
+      // smaller: redrawn scale handled by caller via h; add a cap dot
+      dot(cx, shY - headR * 1.9, headR * 0.5, ink2);
+    }
+  }
+
+  function drawTree(x, feetY, h) {
+    ctx.fillStyle = GRADE.ink;
+    ctx.fillRect(x - h * 0.02, feetY - h * 0.45, h * 0.04, h * 0.45);
+    var r = h * 0.24;
+    dot(x, feetY - h * 0.58, r, GRADE.ink);
+    dot(x - r * 0.55, feetY - h * 0.46, r * 0.7, GRADE.ink);
+    dot(x + r * 0.55, feetY - h * 0.46, r * 0.7, GRADE.ink);
+  }
+
+  function drawBench(x, feetY, h) {
+    ctx.fillStyle = GRADE.ink;
+    ctx.fillRect(x - h * 0.28, feetY - h * 0.16, h * 0.56, h * 0.045);
+    ctx.fillRect(x - h * 0.28, feetY - h * 0.34, h * 0.56, h * 0.04);
+    ctx.fillRect(x - h * 0.24, feetY - h * 0.16, h * 0.035, h * 0.16);
+    ctx.fillRect(x + h * 0.20, feetY - h * 0.16, h * 0.035, h * 0.16);
+  }
+
+  function drawStand(x, feetY, h) {
+    // cart + umbrella + painted sign
+    ctx.fillStyle = GRADE.ink;
+    ctx.fillRect(x - h * 0.30, feetY - h * 0.42, h * 0.60, h * 0.30); // cart body
+    ctx.fillStyle = GRADE.win;
+    ctx.fillRect(x - h * 0.26, feetY - h * 0.38, h * 0.52, h * 0.12); // serving hatch
+    ctx.fillStyle = GRADE.ink;
+    ctx.fillRect(x - h * 0.02, feetY - h * 0.95, h * 0.04, h * 0.55); // pole
+    // umbrella arc
+    ctx.beginPath(); ctx.moveTo(x - h * 0.55, feetY - h * 0.92);
+    ctx.arc(x, feetY - h * 0.92, h * 0.55, Math.PI, 0); ctx.closePath(); ctx.fill();
+    // painted sign board
+    ctx.fillStyle = GRADE.win;
+    ctx.fillRect(x - h * 0.30, feetY - h * 0.62, h * 0.60, h * 0.16);
+    ctx.fillStyle = GRADE.ink;
+    ctx.font = 'bold ' + Math.max(9, Math.round(h * 0.09)) + 'px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('HOT DOGS', x, feetY - h * 0.54);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    // wheels
+    dot(x - h * 0.20, feetY - h * 0.02, h * 0.05, GRADE.ink);
+    dot(x + h * 0.20, feetY - h * 0.02, h * 0.05, GRADE.ink);
+  }
+
+  function drawStore(x, feetY, h) {
+    ctx.fillStyle = GRADE.bldg[1];
+    ctx.fillRect(x - h * 0.5, feetY - h * 0.85, h * 1.0, h * 0.85);
+    ctx.fillStyle = GRADE.ink;
+    // awning stripes
+    for (var i = 0; i < 5; i++) {
+      ctx.fillRect(x - h * 0.5 + i * h * 0.2, feetY - h * 0.85, h * 0.1, h * 0.16);
+    }
+    ctx.fillStyle = GRADE.win;
+    ctx.fillRect(x - h * 0.42, feetY - h * 0.62, h * 0.84, h * 0.5);
+    ctx.fillStyle = GRADE.ink;
+    ctx.fillRect(x - h * 0.02, feetY - h * 0.62, h * 0.04, h * 0.5);
+  }
+
+  function drawScaffold(x, feetY, h) {
+    ctx.strokeStyle = GRADE.ink; ctx.lineWidth = h * 0.03; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x - h * 0.35, feetY);
+    ctx.lineTo(x + h * 0.30, feetY - h * 0.95); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + h * 0.35, feetY);
+    ctx.lineTo(x - h * 0.30, feetY - h * 0.95); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x - h * 0.42, feetY - h * 0.5);
+    ctx.lineTo(x + h * 0.42, feetY - h * 0.5); ctx.stroke();
+  }
+
+  function drawBanner(x, feetY, h) {
+    ctx.strokeStyle = GRADE.ink; ctx.lineWidth = h * 0.035; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x - h * 0.3, feetY);
+    ctx.lineTo(x - h * 0.3, feetY - h * 1.05); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + h * 0.3, feetY);
+    ctx.lineTo(x + h * 0.3, feetY - h * 1.05); ctx.stroke();
+    ctx.fillStyle = GRADE.win;
+    ctx.fillRect(x - h * 0.3, feetY - h * 1.05, h * 0.6, h * 0.22);
+    ctx.fillStyle = GRADE.ink;
+    ctx.font = 'bold ' + Math.max(9, Math.round(h * 0.09)) + 'px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('PARADE', x, feetY - h * 0.94);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  }
+
+  function drawDrum(x, feetY, h) {
+    ctx.fillStyle = GRADE.ink;
+    ctx.fillRect(x - h * 0.16, feetY - h * 0.45, h * 0.32, h * 0.42);
+    ctx.fillStyle = GRADE.win;
+    ctx.fillRect(x - h * 0.16, feetY - h * 0.45, h * 0.32, h * 0.05);
+  }
+
+  function drawLamp(x, feetY, h) {
+    ctx.fillStyle = GRADE.ink;
+    ctx.fillRect(x - h * 0.015, feetY - h, h * 0.03, h);
+    ctx.beginPath(); ctx.moveTo(x, feetY - h);
+    ctx.lineTo(x + h * 0.18, feetY - h); ctx.stroke();
+    ctx.strokeStyle = GRADE.ink; ctx.lineWidth = h * 0.03;
+    dot(x + h * 0.18, feetY - h + h * 0.03, h * 0.035, GRADE.win);
+  }
+
+  // ---------- draw ----------
+  function draw() {
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    var parade = route.parade;
+    var sky = parade ? GRADE.skyHot : GRADE.sky;
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+
+    var horizonY = H * HORIZON;
+    var cx0 = W * 0.5; // screen x of routeX
+
+    // buildings (parallax 0.45)
+    for (var b = 0; b < route.buildings.length; b++) {
+      var bd = route.buildings[b];
+      var sx = bd.x - routeX * 0.45 + cx0;
+      if (sx + bd.w < -20 || sx > W + 20) continue;
+      ctx.fillStyle = GRADE.bldg[bd.tone];
+      ctx.fillRect(sx, horizonY - bd.h, bd.w, bd.h);
+      ctx.fillStyle = GRADE.win;
+      var rows = bd.wins, cols = bd.cols;
+      for (var r = 0; r < rows; r++) {
+        for (var c = 0; c < cols; c++) {
+          if ((r * 7 + c * 3 + b) % 4 === 0) continue; // dark windows
+          ctx.fillRect(sx + bd.w * (0.12 + c * 0.76 / cols),
+                       horizonY - bd.h * (0.78 - r * 0.62 / rows),
+                       bd.w * 0.10, bd.h * 0.10);
+        }
+      }
+    }
+
+    // sidewalk + street: figures stand on the sidewalk, street is foreground
+    ctx.fillStyle = GRADE.walk;
+    ctx.fillRect(0, horizonY, W, H * 0.22);
+    ctx.fillStyle = GRADE.street;
+    ctx.fillRect(0, horizonY + H * 0.22, W, H * 0.20);
+    // curb line
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(0, horizonY + H * 0.22 - 2, W, 2);
+
+    // street markings: faint dashed center line + manholes, parallax 1.0
+    var mrng = mulberry32(route.seed ^ 0x3c3c);
+    var manX = [];
+    for (var mx = 200 * S; mx < routeEnd; mx += (900 + mrng() * 700) * S) manX.push(mx);
+    ctx.fillStyle = 'rgba(230,230,226,0.10)';
+    for (var dx = 0; dx < routeEnd + W; dx += 180 * S) {
+      var dshX = dx - routeX + cx0;
+      if (dshX > -60 && dshX < W + 60) ctx.fillRect(dshX, H * 0.90, 70 * S, 3);
+    }
+    ctx.strokeStyle = 'rgba(230,230,226,0.12)';
+    ctx.lineWidth = 2;
+    for (var mn = 0; mn < manX.length; mn++) {
+      var mhX = manX[mn] - routeX + cx0;
+      if (mhX > -60 && mhX < W + 60) {
+        ctx.beginPath(); ctx.moveTo(mhX + 26 * S, H * 0.87);
+        ctx.arc(mhX, H * 0.87, 26 * S, 0, Math.PI * 2); ctx.stroke();
+      }
+    }
+
+    // crosswalk stripes at the crosswalk vignette (parallax 1.0)
+    for (var v = 0; v < route.vigs.length; v++) {
+      if (route.vigs[v] !== 'crosswalk') continue;
+      var cwx = v * SPACING * S - routeX + cx0;
+      if (cwx < -300 * S || cwx > W + 300 * S) continue;
+      ctx.fillStyle = 'rgba(230,230,226,0.75)';
+      for (var s2 = 0; s2 < 6; s2++) {
+        ctx.fillRect(cwx - 130 * S + s2 * 46 * S, horizonY + H * 0.225,
+                     26 * S, H * 0.17);
+      }
+    }
+
+    // figures + furniture, far depth first
+    var items = [];
+    var figs = allFigures();
+    for (var f = 0; f < figs.length; f++) items.push({ kind: 'fig', d: figs[f].depth, o: figs[f] });
+    for (var fu = 0; fu < route.furniture.length; fu++) {
+      items.push({ kind: 'fur', d: route.furniture[fu].depth, o: route.furniture[fu] });
+    }
+    items.sort(function (a, b2) { return a.d - b2.d; });
+    for (var it = 0; it < items.length; it++) {
+      var o = items[it].o, d = items[it].d;
+      var feetY = H * (0.64 + 0.16 * d);
+      var hh = d * 0.26 * H;
+      if (items[it].kind === 'fur') {
+        var fwx = o.x - routeX * 0.8 + cx0;
+        if (fwx < -80 || fwx > W + 80) continue;
+        var fh = 0.16 * H * d;
+        if (o.kind === 'lamp') drawLamp(fwx, feetY, fh);
+        else if (o.kind === 'hydrant') {
+          ctx.fillStyle = GRADE.ink;
+          ctx.fillRect(fwx - fh * 0.08, feetY - fh * 0.5, fh * 0.16, fh * 0.5);
+          dot(fwx, feetY - fh * 0.55, fh * 0.09, GRADE.ink);
+        } else {
+          // trash can: body with a lid and a light band, so it reads as an object
+          ctx.fillStyle = GRADE.ink;
+          ctx.fillRect(fwx - fh * 0.14, feetY - fh * 0.42, fh * 0.28, fh * 0.42);
+          ctx.fillRect(fwx - fh * 0.17, feetY - fh * 0.47, fh * 0.34, fh * 0.06);
+          ctx.fillStyle = 'rgba(230,230,226,0.35)';
+          ctx.fillRect(fwx - fh * 0.14, feetY - fh * 0.30, fh * 0.28, fh * 0.04);
+        }
+        continue;
+      }
+      var px = o.x - routeX + cx0;
+      if (px < -260 * S || px > W + 260 * S) continue;
+      var bob = walking ? Math.sin(walkTime * 7 + o.phase) * 1.4 * S : 0;
+      var fy = feetY + bob;
+      var ph = (o.type === 'kid') ? hh * 0.62 : hh;
+      if (o.type === 'tree') drawTree(px, fy, ph * 1.05);
+      else if (o.type === 'bench') drawBench(px, fy, ph);
+      else if (o.type === 'stand') drawStand(px, fy, ph * 1.15);
+      else if (o.type === 'store') drawStore(px, fy, ph);
+      else if (o.type === 'scaffold') drawScaffold(px, fy, ph);
+      else if (o.type === 'banner') drawBanner(px, fy, ph);
+      else if (o.type === 'drum') { drawDrum(px, fy, ph); person(px, fy, ph, 'walk', o.phase, walkTime); }
+      else person(px, fy, ph, o.type, o.phase, walkTime);
+    }
+
+    // parade confetti dots
+    if (parade) {
+      var crng = mulberry32(route.seed ^ 0x77aa);
+      for (var cf = 0; cf < 90; cf++) {
+        var cfx = crng() * W, cfy = H * 0.08 + crng() * H * 0.4;
+        dot(cfx, cfy, 1.2 * S + crng() * 1.4, crng() < 0.5 ? 'rgba(20,20,20,0.5)' : 'rgba(235,235,230,0.6)');
+      }
+    }
+
+    // HP5 grain, static field
+    for (var g = 0; g < grain.length; g++) {
+      var gd = grain[g];
+      ctx.fillStyle = gd.w ? 'rgba(235,235,230,' + gd.a.toFixed(4) + ')'
+                           : 'rgba(10,10,10,' + gd.a.toFixed(4) + ')';
+      ctx.fillRect(gd.x * W, gd.y * H, gd.r, gd.r);
+    }
+
+    // edge darkening, stepped bands (no gradients)
+    var eA = GRADE.edge;
+    ctx.fillStyle = 'rgba(8,8,8,' + eA.toFixed(4) + ')';
+    ctx.fillRect(0, 0, W, 14 * S); ctx.fillRect(0, H - 14 * S, W, 14 * S);
+    ctx.fillRect(0, 0, 14 * S, H); ctx.fillRect(W - 14 * S, 0, 14 * S, H);
+    ctx.fillStyle = 'rgba(8,8,8,' + (eA * 0.55).toFixed(4) + ')';
+    ctx.fillRect(0, 14 * S, W, 14 * S); ctx.fillRect(0, H - 28 * S, W, 14 * S);
+    ctx.fillRect(14 * S, 0, 14 * S, H); ctx.fillRect(W - 28 * S, 0, 14 * S, H);
+
+    // day-change fade
+    if (fade > 0.01) {
+      ctx.fillStyle = 'rgba(8,8,8,' + (fade * 0.9).toFixed(4) + ')';
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // caption plate, 895-899 convention: small and quiet, bottom left
+    var plateX = 14, plateH = 40, plateY = H - plateH - 12;
+    ctx.font = '13px sans-serif';
+    var wTitle = ctx.measureText('No.914 – The Timestamp Route').width;
+    ctx.font = '11px sans-serif';
+    var wDate = ctx.measureText('2004 · 07 · 13').width;
+    var plateW = Math.max(wTitle, wDate) + 20;
+    ctx.fillStyle = 'rgba(12,10,9,0.55)';
+    ctx.fillRect(plateX, plateY, plateW, plateH);
+    ctx.fillStyle = 'rgba(238,230,214,0.88)';
+    ctx.font = '13px sans-serif';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    ctx.fillText('No.914 – The Timestamp Route', plateX + 10, plateY + 17);
+    ctx.fillStyle = 'rgba(238,230,214,0.55)';
+    ctx.font = '11px sans-serif';
+    ctx.fillText('2004 · 07 · 13', plateX + 10, plateY + 33);
+    // hint, bottom right; on narrow screens it rides above the plate
+    ctx.fillStyle = 'rgba(238,230,214,0.50)';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'right';
+    if (W < 560) ctx.fillText("Tap to begin the day's walk", W - 14, plateY - 10);
+    else ctx.fillText("Tap to begin the day's walk", W - 14, H - 16);
+    ctx.textAlign = 'left';
+  }
+
+  // ---------- interaction: tap starts the day's walk ----------
+  var downX = 0, downY = 0, downT = 0, moved = 0, lastX = 0, lastY = 0;
+  function pos(e) {
+    var r = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+    return { x: (e.clientX || 0) - r.left, y: (e.clientY || 0) - r.top };
+  }
+  function onDown(e) {
+    var q = pos(e);
+    downX = lastX = q.x; downY = lastY = q.y; moved = 0; downT = walkTime;
+    if (e.preventDefault) e.preventDefault();
+  }
+  function onMove(e) {
+    var q = pos(e);
+    moved += Math.abs(q.x - lastX) + Math.abs(q.y - lastY);
+    lastX = q.x; lastY = q.y;
+  }
+  function onUp(e) {
+    var dur = walkTime - downT;
+    if (dur < 5 && moved < 10) {
+      // a tap: start this day's walk, or start the next day if this one ended
+      if (walking) return;
+      if (routeX >= routeEnd - 1) {
+        dayIndex++;
+        buildDay(dayIndex);
+        routeX = 0;
+        fade = 1;
+      }
+      walking = true;
+    }
+  }
+  if (canvas.addEventListener) {
+    canvas.addEventListener('pointerdown', onDown);
+    canvas.addEventListener('pointermove', onMove);
+    canvas.addEventListener('pointerup', onUp);
+    canvas.addEventListener('pointercancel', onUp);
+  }
+
+  // ---------- boot ----------
+  resize();
+  if (typeof window !== 'undefined') {
+    if (window.visualViewport && window.visualViewport.addEventListener) {
+      window.visualViewport.addEventListener('resize', function () { resize(); draw(); });
+    }
+    if (window.addEventListener) {
+      window.addEventListener('resize', function () { resize(); draw(); });
+    }
+  }
+
+  draw(); // frame one: day 1 staged at the park, synchronous, fixed phase
+
+  var lastStamp = -1, acc = 0;
+  var DT = 1 / 30;
+  function frame(stamp) {
+    if (lastStamp < 0) lastStamp = stamp;
+    var elapsed = (stamp - lastStamp) / 1000;
+    lastStamp = stamp;
+    if (elapsed > 0.25) elapsed = 0.25;
+    acc += elapsed;
+    var n = 0;
+    while (acc >= DT && n < 5) {
+      acc -= DT; n++;
+      if (walking) {
+        walkTime += DT;
+        routeX += SPEED * S * DT;
+        if (routeX >= routeEnd) { routeX = routeEnd; walking = false; }
+      }
+      if (fade > 0) fade = Math.max(0, fade - DT / 0.5);
+    }
+    draw();
+    if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(frame);
+  }
+  if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(frame);
+
+  // ---------- QA hooks ----------
+  function countFiguresInView() {
+    var figs = allFigures();
+    var cx0 = W * 0.5, n = 0;
+    for (var i = 0; i < figs.length; i++) {
+      var px = figs[i].x - routeX + cx0;
+      if (px > -40 && px < W + 40 && figs[i].type !== 'tree' && figs[i].type !== 'bench') n++;
+    }
+    return n;
+  }
+  function inkCoverage() {
+    var img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    var d = img.data, dark = 0, total = d.length / 4;
+    for (var i = 0; i < d.length; i += 4) {
+      if (d[i] < 64 && d[i + 1] < 64 && d[i + 2] < 64) dark++;
+    }
+    return dark / total;
+  }
+  function setDay(d, rx) {
+    dayIndex = d;
+    buildDay(d);
+    routeX = (typeof rx === 'number') ? rx : 0;
+    walking = false; fade = 0; walkTime = 0;
+    draw();
+  }
+  var api = {
+    daySeed: daySeed, isParadeDay: isParadeDay, setDay: setDay,
+    countFiguresInView: countFiguresInView, inkCoverage: inkCoverage,
+    orderFor: function (d) { var r = buildDay(d); var o = r.vigs.slice(); buildDay(dayIndex); routeX = 0; return o; },
+    state: function () { return { day: dayIndex, seed: route.seed, parade: route.parade,
+      vigs: route.vigs.slice(), routeX: routeX, walking: walking,
+      speedPxS: SPEED * S, dwellS: SPACING * S / (SPEED * S) }; }
+  };
+  if (typeof window !== 'undefined') window.__914 = api;
+  if (typeof globalThis !== 'undefined') globalThis.__914 = api;
+})();
+</script>
+</body>
+</html>
