@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sigma Dial</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #f5f0e3; }
+  canvas { display: block; }
+  #cap {
+    position: absolute; left: 12px; bottom: 12px; z-index: 2;
+    background: #f5f0e3; color: #292420;
+    font-family: Helvetica, Arial, sans-serif;
+    padding: 7px 10px 8px; border-radius: 2px;
+    max-width: calc(100vw - 24px); box-sizing: border-box;
+  }
+  #cap b { display: block; font-size: 13px; font-weight: bold; letter-spacing: 0.02em; }
+  #cap span { display: block; font-size: 12px; margin-top: 2px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="cap"><b>Sigma Dial</b><span id="dose">Drag across the frame to change the smoothing. Tap for a new field.</span></div>
+<script>
+(function () {
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+
+  // Query: ?sigma=<float> pins the smoothing dose, continuous, no snapping.
+  // ?seed=<int> pins the field seed; default seed is fixed, fully deterministic.
+  // ?bare=1 hides the caption (judging sheet frames). The ring census is
+  // drawn on the canvas itself, so it stays visible in bare mode.
+  var qs = {};
+  (location.search || '').replace(/^\?/, '').split('&').forEach(function (kv) {
+    var p = kv.split('='); if (p[0]) qs[p[0]] = p[1];
+  });
+  var seed = (qs.seed !== undefined && qs.seed !== '') ? (parseInt(qs.seed, 10) || 0) : 20261206;
+  var bare = qs.bare === '1';
+  if (bare) {
+    var cap = document.getElementById('cap');
+    if (cap) cap.style.display = 'none';
+  }
+
+  // Layout-safe pattern (standing requirement from CAL6 on): the first frame
+  // is deferred to requestAnimationFrame after layout, resize() guards
+  // against zero-size layout, and every resize redraws through rAF, so a
+  // late layout size can never leave a blank canvas. In headless renders
+  // without rAF the fallback calls the frame synchronously.
+  var raf = (typeof requestAnimationFrame === 'function')
+    ? requestAnimationFrame
+    : function (fn) { fn(); };
+
+  var W = 0, H = 0, drawQueued = false;
+  function resize() {
+    var vv = window.visualViewport;
+    var w = Math.round(vv ? vv.width : window.innerWidth);
+    var h = Math.round(vv ? vv.height : window.innerHeight);
+    if (w < 2 || h < 2) return;
+    if (w === W && h === H) return;
+    W = w; H = h;
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    queueDraw();
+  }
+  function queueDraw() {
+    if (drawQueued) return;
+    drawQueued = true;
+    raf(function () { drawQueued = false; draw(0); });
+  }
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+  window.addEventListener('resize', resize);
+  // NOTE: the first frame is scheduled at the END of this IIFE, after every
+  // var assignment below. Scheduling it here would draw before PAPER, INK,
+  // and DEFAULT_SIGMA are assigned whenever the rAF fallback runs the frame
+  // synchronously (headless renders), leaving the frame black.
+
+  // Square-composed piece (standing rule from bug:000076, same as the
+  // No.956/No.962 fixes): the artwork is a square of side min(W, H),
+  // centered in the viewport. On a phone that square spans the full width,
+  // so the piece reads full-bleed there. The page ground is the piece's own
+  // paper color, so phone and desktop share one layout.
+  var isPhone = (Math.min(window.screen.width, window.screen.height) < 700) ||
+    (window.innerHeight > window.innerWidth * 1.15);
+  if (isPhone && document.body) document.body.style.background = '#f5f0e3';
+
+  // The one variable: the smoothing dose sigma, in normalized field units,
+  // continuous from 0 to 0.04. No snapping: a drag scrubs every dose in
+  // between, and ?sigma= pins any value exactly.
+  var DEFAULT_SIGMA = 0.0019;
+  function clampSigma(s) {
+    if (!(s > 0)) return 0;
+    if (s > 0.04) return 0.04;
+    return s;
+  }
+  function sigmaValue() {
+    if (qs.sigma !== undefined && qs.sigma !== '') {
+      var s = parseFloat(qs.sigma);
+      if (isFinite(s)) return clampSigma(s);
+    }
+    return DEFAULT_SIGMA;
+  }
+  var sigma = sigmaValue();
+
+  var PAPER = '#f5f0e3';
+  var INK = '#292420';
+
+  // mulberry32: small deterministic PRNG, fixed seed, fixed call order.
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // The field, reused verbatim from CAL6 level-decision: a low-frequency
+  // wave plus six Gaussian bumps of mixed sign. Positive bumps are peaks,
+  // negative bumps are basins, so the contour family has several closed
+  // loops at several levels instead of one landmass. Anchors are fixed so
+  // the default seed always reads; the seed jitters centers by up to 0.04,
+  // amplitudes and widths by 0.85 to 1.15, and the wave phase.
+  function makeField(seed) {
+    var rng = mulberry32(seed);
+    var anchors = [
+      { cx: 0.26, cy: 0.30, amp: 0.34, sig: 0.17 },
+      { cx: 0.72, cy: 0.66, amp: 0.30, sig: 0.19 },
+      { cx: 0.66, cy: 0.24, amp: 0.24, sig: 0.12 },
+      { cx: 0.44, cy: 0.62, amp: -0.30, sig: 0.16 },
+      { cx: 0.18, cy: 0.78, amp: -0.22, sig: 0.14 },
+      { cx: 0.88, cy: 0.44, amp: -0.18, sig: 0.11 }
+    ];
+    var bumps = [];
+    var i;
+    for (i = 0; i < anchors.length; i++) {
+      var a = anchors[i];
+      bumps.push({
+        cx: a.cx + (rng() * 2 - 1) * 0.04,
+        cy: a.cy + (rng() * 2 - 1) * 0.04,
+        amp: a.amp * (0.85 + 0.30 * rng()),
+        sig: a.sig * (0.85 + 0.30 * rng())
+      });
+    }
+    var ph = rng() * 6.283185307179586;
+    var wamp = 0.08 + 0.04 * rng();
+    return function (u, v) {
+      var f = 0.5 + wamp * Math.sin(6.283185307179586 * (0.9 * u + 0.5 * v) + ph);
+      for (var j = 0; j < bumps.length; j++) {
+        var b = bumps[j];
+        var du = u - b.cx, dv = v - b.cy;
+        f += b.amp * Math.exp(-(du * du + dv * dv) / (2 * b.sig * b.sig));
+      }
+      return f;
+    };
+  }
+
+  // Contour grid: 360 cells across the square, 361 nodes per side. The
+  // field is sampled once on the nodes; each dose blurs that one grid.
+  var GRID = 360;
+  var NODES = GRID + 1;
+  var field = makeField(seed);
+  var baseGrid = new Float64Array(NODES * NODES);
+  function sampleBaseGrid() {
+    var gi, gj;
+    for (gj = 0; gj < NODES; gj++) {
+      for (gi = 0; gi < NODES; gi++) {
+        baseGrid[gj * NODES + gi] = field(gi / GRID, gj / GRID);
+      }
+    }
+  }
+  sampleBaseGrid();
+
+  // The 12 levels are FIXED numbers, anchored to the default seed's
+  // unsmoothed field range (fmin 0.2075, fmax 0.9797 from a 65 by 65 scan
+  // of seed 20261206). They do not move when the seed changes: a tap
+  // reseed shows a different geography under the same level set, so the
+  // same twelve cuts slice a new field. Smoothing is allowed to shrink
+  // the field away from the outer levels, which is exactly what it costs.
+  var LEVELS = [0.267, 0.326, 0.386, 0.445, 0.505, 0.564, 0.623, 0.683, 0.742, 0.801, 0.861, 0.920];
+  var NLEVELS = LEVELS.length;
+
+  // Separable Gaussian blur of the node grid, in grid cells. Blur radius
+  // is sigma times the grid size, per the brief. Edges clamp (replicate).
+  // Blurred grids are cached per sigma; the cache is capped and cleared
+  // when it grows, since a continuous drag visits many doses.
+  var blurCache = {};
+  var blurCacheSize = 0;
+  function blurGrid(sigma) {
+    var key = String(sigma);
+    if (blurCache[key]) return blurCache[key];
+    if (sigma <= 0) { blurCache[key] = baseGrid; blurCacheSize++; return baseGrid; }
+    if (blurCacheSize > 64) { blurCache = {}; blurCacheSize = 0; }
+    var sc = sigma * GRID;
+    var R = Math.ceil(3 * sc);
+    var k = new Float64Array(2 * R + 1);
+    var ki, sum = 0;
+    for (ki = -R; ki <= R; ki++) {
+      k[ki + R] = Math.exp(-(ki * ki) / (2 * sc * sc));
+      sum += k[ki + R];
+    }
+    for (ki = 0; ki < k.length; ki++) k[ki] /= sum;
+    var tmp = new Float64Array(NODES * NODES);
+    var out = new Float64Array(NODES * NODES);
+    var i, j, t, idx, acc;
+    for (j = 0; j < NODES; j++) {
+      for (i = 0; i < NODES; i++) {
+        acc = 0;
+        for (t = -R; t <= R; t++) {
+          idx = i + t;
+          if (idx < 0) idx = 0;
+          if (idx >= NODES) idx = NODES - 1;
+          acc += k[t + R] * baseGrid[j * NODES + idx];
+        }
+        tmp[j * NODES + i] = acc;
+      }
+    }
+    for (j = 0; j < NODES; j++) {
+      for (i = 0; i < NODES; i++) {
+        acc = 0;
+        for (t = -R; t <= R; t++) {
+          idx = j + t;
+          if (idx < 0) idx = 0;
+          if (idx >= NODES) idx = NODES - 1;
+          acc += k[t + R] * tmp[idx * NODES + i];
+        }
+        out[j * NODES + i] = acc;
+      }
+    }
+    blurCache[key] = out;
+    blurCacheSize++;
+    return out;
+  }
+
+  // Marching squares: one segment per cell edge crossing, linearly
+  // interpolated. Saddle cells (cases 5 and 10) split by the cell center
+  // value, so loops stay closed and never cross. Edge ids: 0 top, 1 right,
+  // 2 bottom, 3 left. Case table gives the edge pairs per case.
+  var CASES = [
+    null, [[3, 2]], [[2, 1]], [[3, 1]], [[0, 1]], 'saddle5',
+    [[0, 2]], [[0, 3]], [[0, 3]], [[0, 2]], 'saddle10',
+    [[0, 1]], [[3, 1]], [[2, 1]], [[3, 2]], null
+  ];
+
+  // Ring census: a ring is a closed contour loop, a connected component
+  // of the segment graph in which every vertex has degree 2. Open chains
+  // that run off the frame end in degree-1 vertices and do not count.
+  // Segments are in cell units; keys quantize to 1e-6 of a cell so shared
+  // edge points match exactly.
+  function countRings(segsByLevel) {
+    var total = 0;
+    var perLevel = [];
+    var li, s, k1, k2;
+    function key(x, y) { return Math.round(x * 1e6) + ',' + Math.round(y * 1e6); }
+    for (li = 0; li < segsByLevel.length; li++) {
+      var segs = segsByLevel[li];
+      var deg = {};
+      var adj = {};
+      for (s = 0; s < segs.length; s++) {
+        k1 = key(segs[s][0], segs[s][1]);
+        k2 = key(segs[s][2], segs[s][3]);
+        deg[k1] = (deg[k1] || 0) + 1;
+        deg[k2] = (deg[k2] || 0) + 1;
+        if (!adj[k1]) adj[k1] = [];
+        if (!adj[k2]) adj[k2] = [];
+        adj[k1].push(s);
+        adj[k2].push(s);
+      }
+      var visited = {};
+      var rings = 0;
+      var s0, stack, si, ka, kb, nb, n, closed, vk;
+      var verts = {};
+      for (s0 = 0; s0 < segs.length; s0++) {
+        if (visited[s0]) continue;
+        stack = [s0];
+        visited[s0] = 1;
+        verts = {};
+        closed = true;
+        while (stack.length) {
+          si = stack.pop();
+          ka = key(segs[si][0], segs[si][1]);
+          kb = key(segs[si][2], segs[si][3]);
+          verts[ka] = 1;
+          verts[kb] = 1;
+          nb = adj[ka].concat(adj[kb]);
+          for (n = 0; n < nb.length; n++) {
+            if (!visited[nb[n]]) { visited[nb[n]] = 1; stack.push(nb[n]); }
+          }
+        }
+        for (vk in verts) {
+          if (deg[vk] !== 2) { closed = false; break; }
+        }
+        if (closed) rings++;
+      }
+      perLevel.push(rings);
+      total += rings;
+    }
+    return { total: total, perLevel: perLevel };
+  }
+
+  var rings = 0;
+  var ringPerLevel = [];
+
+  function draw(t) {
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = PAPER;
+    ctx.fillRect(0, 0, W, H);
+
+    var S = Math.min(W, H);
+    var ox = (W - S) / 2, oy = (H - S) / 2;
+    var grid = blurGrid(sigma);
+    var cell = S / GRID;
+
+    var lw = Math.max(1, S / 720 * 1.5); // line weight fixed across siblings
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = lw;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    // Collect segments per level in cell units, count the rings, then draw.
+    var segsByLevel = [];
+    var segCounts = [];
+    var k, i, j, a, b, c, d, cc, idx, L, s, e, p, q, pairs, pi;
+    var pts = [null, null, null, null];
+    for (k = 0; k < NLEVELS; k++) {
+      L = LEVELS[k];
+      var segs = [];
+      segCounts[k] = 0;
+      for (j = 0; j < GRID; j++) {
+        for (i = 0; i < GRID; i++) {
+          a = grid[j * NODES + i];             // top-left
+          b = grid[j * NODES + i + 1];         // top-right
+          c = grid[(j + 1) * NODES + i + 1];   // bottom-right
+          d = grid[(j + 1) * NODES + i];       // bottom-left
+          idx = 0;
+          if (a >= L) idx |= 8;
+          if (b >= L) idx |= 4;
+          if (c >= L) idx |= 2;
+          if (d >= L) idx |= 1;
+          if (idx === 0 || idx === 15) continue;
+          pts[0] = pts[1] = pts[2] = pts[3] = null;
+          pairs = CASES[idx];
+          if (pairs === 'saddle5') {
+            cc = (a + b + c + d) / 4;
+            pairs = (cc >= L) ? [[0, 3], [2, 1]] : [[0, 1], [3, 2]];
+          } else if (pairs === 'saddle10') {
+            cc = (a + b + c + d) / 4;
+            pairs = (cc >= L) ? [[0, 1], [3, 2]] : [[0, 3], [2, 1]];
+          }
+          for (pi = 0; pi < pairs.length; pi++) {
+            p = edgePoint(pairs[pi][0], i, j);
+            q = edgePoint(pairs[pi][1], i, j);
+            segs.push([p[0], p[1], q[0], q[1]]);
+            segCounts[k]++;
+          }
+        }
+      }
+      segsByLevel.push(segs);
+    }
+
+    var census = countRings(segsByLevel);
+    rings = census.total;
+    ringPerLevel = census.perLevel;
+
+    ctx.beginPath();
+    for (k = 0; k < NLEVELS; k++) {
+      var list = segsByLevel[k];
+      for (s = 0; s < list.length; s++) {
+        ctx.moveTo(ox + list[s][0] * cell, oy + list[s][1] * cell);
+        ctx.lineTo(ox + list[s][2] * cell, oy + list[s][3] * cell);
+      }
+    }
+    ctx.stroke();
+
+    // The census is part of the picture: drawn on the canvas in small
+    // plain text, bottom-left inside the square, so it appears in stills,
+    // in bare mode, and updates live during a drag.
+    var fs = Math.max(11, S * 0.018);
+    ctx.font = fs + 'px Helvetica, Arial, sans-serif';
+    ctx.fillStyle = INK;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText('Rings ' + rings, ox + S * 0.02, oy + S - S * 0.016);
+
+    function edgePoint(e, i, j) {
+      if (pts[e]) return pts[e];
+      var p0, p1, v0, v1;
+      if (e === 0) { p0 = [i, j]; p1 = [i + 1, j]; v0 = a; v1 = b; }
+      else if (e === 1) { p0 = [i + 1, j]; p1 = [i + 1, j + 1]; v0 = b; v1 = c; }
+      else if (e === 2) { p0 = [i, j + 1]; p1 = [i + 1, j + 1]; v0 = d; v1 = c; }
+      else { p0 = [i, j]; p1 = [i, j + 1]; v0 = a; v1 = d; }
+      s = (L - v0) / (v1 - v0);
+      if (s < 0) s = 0; if (s > 1) s = 1;
+      pts[e] = [p0[0] + (p1[0] - p0[0]) * s, p0[1] + (p1[1] - p0[1]) * s];
+      return pts[e];
+    }
+
+    if (qs.stats !== undefined && qs.stats !== '') {
+      var gmin = Infinity, gmax = -Infinity, n;
+      for (n = 0; n < grid.length; n++) {
+        if (grid[n] < gmin) gmin = grid[n];
+        if (grid[n] > gmax) gmax = grid[n];
+      }
+      var liveLevels = 0;
+      for (k = 0; k < NLEVELS; k++) if (segCounts[k] > 0) liveLevels++;
+      console.log(JSON.stringify({
+        sigma: sigma, seed: seed, W: W, H: H, S: S,
+        gmin: +gmin.toFixed(4), gmax: +gmax.toFixed(4),
+        liveLevels: liveLevels, segCounts: segCounts,
+        totalSegs: segCounts.reduce(function (t, v) { return t + v; }, 0),
+        rings: rings, ringPerLevel: ringPerLevel
+      }));
+    }
+    updateCaption();
+  }
+
+  function updateCaption() {
+    var dose = document.getElementById('dose');
+    if (dose) dose.textContent = 'Drag across the frame to change the smoothing. Tap for a new field. Now at sigma ' + sigma.toFixed(4) + ', seed ' + seed + ', Rings ' + rings + '.';
+  }
+
+  // Drag scrubs sigma continuously: horizontal position inside the square
+  // maps 0 (left edge) to 0.04 (right edge), no stops, no snapping. This
+  // is the earned interaction, on the priced variable only. A tap, a press
+  // and release without moving, reseeds the field instead: a new geography
+  // under the same twelve anchored levels. Never click-to-reload.
+  var down = false, dragging = false;
+  var downX = 0, downY = 0;
+  function sigmaFromEvent(ev) {
+    var S = Math.min(W, H);
+    var ox = (W - S) / 2;
+    var x = (typeof ev.clientX === 'number') ? ev.clientX : 0;
+    var u = (x - ox) / S;
+    if (u < 0) u = 0;
+    if (u > 1) u = 1;
+    return clampSigma(u * 0.04);
+  }
+  function setSigma(next) {
+    if (next === sigma) return;
+    sigma = next;
+    updateCaption();
+    draw(0);
+  }
+  function reseed() {
+    seed += 1;
+    field = makeField(seed);
+    sampleBaseGrid();
+    blurCache = {};
+    blurCacheSize = 0;
+    updateCaption();
+    draw(0);
+  }
+  canvas.addEventListener('pointerdown', function (ev) {
+    down = true;
+    dragging = false;
+    downX = (typeof ev.clientX === 'number') ? ev.clientX : 0;
+    downY = (typeof ev.clientY === 'number') ? ev.clientY : 0;
+    if (canvas.setPointerCapture && ev.pointerId !== undefined) {
+      try { canvas.setPointerCapture(ev.pointerId); } catch (e) {}
+    }
+  });
+  canvas.addEventListener('pointermove', function (ev) {
+    if (!down) return;
+    var x = (typeof ev.clientX === 'number') ? ev.clientX : 0;
+    var y = (typeof ev.clientY === 'number') ? ev.clientY : 0;
+    if (!dragging) {
+      var dx = x - downX, dy = y - downY;
+      if (dx * dx + dy * dy < 64) return; // under 8 px: still a possible tap
+      dragging = true;
+    }
+    setSigma(sigmaFromEvent(ev));
+  });
+  canvas.addEventListener('pointerup', function () {
+    if (down && !dragging) reseed();
+    down = false;
+    dragging = false;
+  });
+  canvas.addEventListener('pointercancel', function () {
+    down = false;
+    dragging = false;
+  });
+
+  updateCaption();
+  raf(resize); // first frame deferred to rAF after layout; see note above
+})();
+</script>
+</body>
+</html>
