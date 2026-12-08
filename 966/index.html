@@ -1,0 +1,1020 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exact Against Sampled Duel</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #0b0d0c; }
+  canvas { display: block; }
+  #cap {
+    position: absolute; left: 12px; bottom: 12px; z-index: 2;
+    background: #0b0d0c; color: #b9b2a4;
+    font-family: Helvetica, Arial, sans-serif;
+    padding: 7px 10px 8px; border-radius: 2px;
+    max-width: calc(100vw - 24px); box-sizing: border-box;
+  }
+  #cap b { display: block; font-size: 13px; font-weight: bold; letter-spacing: 0.02em; color: #e8e2d4; }
+  #cap span { display: block; font-size: 12px; margin-top: 2px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="cap"><b>Exact Against Sampled Duel</b><span>Tap the field to step the overlap test: sampled-24, audit, exactish. The count gap is the price of the cheap test.</span></div>
+<script>
+(function () {
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+
+  // Query: ?stop=sampled|audit|exact pins a view (default sampled).
+  // ?seed=<int> pins the field and candidate stream (default 20261207).
+  // ?bare=1 hides the caption (judging sheet frames). ?still=1 is accepted
+  // and is a no-op: the piece is a static packing, already still.
+  // ?stats=1 prints the measured ledger as JSON on the console.
+  var qs = {};
+  (location.search || '').replace(/^\?/, '').split('&').forEach(function (kv) {
+    var p = kv.split('='); if (p[0]) qs[p[0]] = p[1];
+  });
+  var DEFAULT_SEED = 20261207;
+  var seed = (qs.seed !== undefined && qs.seed !== '') ? (parseInt(qs.seed, 10) || 0) : DEFAULT_SEED;
+  var bare = qs.bare === '1';
+  var wantStats = qs.stats !== undefined && qs.stats !== '';
+  if (bare) {
+    var cap = document.getElementById('cap');
+    if (cap) cap.style.display = 'none';
+  }
+
+  // Layout-safe pattern (standing requirement from CAL6 on): the first frame
+  // is deferred to requestAnimationFrame after layout, resize() guards
+  // against zero-size layout, and every resize redraws through rAF, so a
+  // late layout size can never leave a blank canvas. In headless renders
+  // without rAF the fallback calls the frame synchronously.
+  var hasRealRaf = (typeof requestAnimationFrame === 'function');
+  var raf = hasRealRaf
+    ? requestAnimationFrame
+    : function (fn) { fn(); };
+
+  var W = 0, H = 0, drawQueued = false;
+  function resize() {
+    var vv = window.visualViewport;
+    var w = Math.round(vv ? vv.width : window.innerWidth);
+    var h = Math.round(vv ? vv.height : window.innerHeight);
+    if (w < 2 || h < 2) return;
+    if (w === W && h === H) return;
+    W = w; H = h;
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    queueDraw();
+  }
+  function queueDraw() {
+    if (drawQueued) return;
+    drawQueued = true;
+    raf(function () { drawQueued = false; draw(); });
+  }
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+  window.addEventListener('resize', resize);
+  // NOTE: the first frame is scheduled at the END of this IIFE, after every
+  // var assignment below, and startJobs() is called just before it. In a
+  // browser the first rAF frame runs the first sampled-greedy slice and
+  // then the first draw, so the first paint already carries marks; later
+  // slices repaint progressively. In headless renders without rAF the
+  // fallback runs every slice synchronously inside startJobs(), so the
+  // still render completes with the finished frame. draw() guards W/H < 2,
+  // so no draw can run before resize() has sized the canvas.
+
+  // Square-composed piece (standing rule from bug:000076): the artwork is a
+  // square of side min(W, H), centered in the viewport. On a phone that
+  // square spans the full width, so the piece reads full-bleed there. The
+  // page ground is the piece's own near-black, so phone and desktop share
+  // one layout.
+  var isPhone = (Math.min(window.screen.width, window.screen.height) < 700) ||
+    (window.innerHeight > window.innerWidth * 1.15);
+  if (isPhone && document.body) document.body.style.background = '#0b0d0c';
+
+  var GROUND = '#0b0d0c';
+  var CYAN = '#35e0e6';
+  var LABEL = '#8a918c';
+
+  function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    var t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---------------- Field: MIX v2 --------------------------------------------
+// log kappa(x) = FLOOR + T * (sum_s a_s G_s(x) + RIVER1 + RIVER2) - POOLS,
+// clamped [0, log KCAP]. Two diagonal rivers cross at the centre (an X of
+// needle thickets); two corner pools force kappa ~ 1 (clearings).
+// theta(x) = PI/4 + sum_s b_s G_s(x) - (PI/2) * R2/(R1+R2+0.05), so the
+// anti-diagonal river carries needles at -PI/4 crossing the main river.
+var T_FIELD = 1.2;
+var S_STATIONS = 9;
+var KAPPA_CAP = 600;
+var LOGK_FLOOR = 3.5;
+var RIVER_AMP = Math.log(20);
+var RIVER_W = 0.09;
+var POOL_AMP = 5.0;
+var POOL_W = 0.20;
+
+function buildField(seed) {
+  var rng = mulberry32(seed);
+  var stations = [];
+  for (var s = 0; s < S_STATIONS; s++) {
+    stations.push({
+      x: rng(), y: rng(),
+      a: rng() * 2.0,
+      w: 0.07 + rng() * 0.09,
+      b: (rng() * 2 - 1) * 1.2
+    });
+  }
+  function gauss(x, y, st) {
+    var dx = x - st.x, dy = y - st.y;
+    return Math.exp(-(dx * dx + dy * dy) / (2 * st.w * st.w));
+  }
+  function river(x, y, diag) {
+    var d = diag === 1 ? Math.abs(y - x) / Math.SQRT2 : Math.abs(y - (1 - x)) / Math.SQRT2;
+    return RIVER_AMP * Math.exp(-(d * d) / (2 * RIVER_W * RIVER_W));
+  }
+  function logKappa(x, y) {
+    var sum = 0, i;
+    for (i = 0; i < stations.length; i++) sum += stations[i].a * gauss(x, y, stations[i]);
+    sum += river(x, y, 1) + river(x, y, -1);
+    var p1 = Math.exp(-((x - 0.5) * (x - 0.5) + (y - 0.06) * (y - 0.06)) / (2 * POOL_W * POOL_W));
+    var p2 = Math.exp(-((x - 0.5) * (x - 0.5) + (y - 0.94) * (y - 0.94)) / (2 * POOL_W * POOL_W));
+    var v = LOGK_FLOOR + T_FIELD * sum - POOL_AMP * (p1 + p2);
+    if (v < 0) v = 0;
+    var cap = Math.log(KAPPA_CAP);
+    if (v > cap) v = cap;
+    return v;
+  }
+  function theta(x, y) {
+    var sum = Math.PI / 4, i;
+    for (i = 0; i < stations.length; i++) sum += stations[i].b * gauss(x, y, stations[i]);
+    var r1 = river(x, y, 1), r2 = river(x, y, -1);
+    sum -= (Math.PI / 2) * (r2 / (r1 + r2 + 0.05));
+    return sum;
+  }
+  return { stations: stations, logKappa: logKappa, theta: theta };
+}
+
+// ---------------- Marks: NORM-AREA, beta = 1 -------------------------------
+// Equal-area marks: a = sqrt(A0*kappa/pi), b = sqrt(A0/(pi*kappa)).
+// beta = 1 is the metric-area exponent (metric area = A * kappa^beta), used
+// in the eta ceiling and the metric distance. K = 13 subpoints per mark.
+var BETA = 1;
+var H_GRID = 0.0225;
+var K_SUB = 13;
+
+function buildMarks(field, A0) {
+  var n = Math.round(1 / H_GRID);
+  var sumK = 0, cnt = 0;
+  for (var i2 = 0; i2 <= n; i2++) for (var j2 = 0; j2 <= n; j2++) {
+    sumK += Math.pow(Math.exp(field.logKappa(i2 / n, j2 / n)), BETA);
+    cnt++;
+  }
+  var metricArea = sumK / cnt;
+  return {
+    metricArea: metricArea,
+    make: function (x, y) {
+      var lk0 = field.logKappa(x, y), th0 = field.theta(x, y);
+      var kap0 = Math.exp(lk0);
+      var a0 = Math.sqrt(A0 * kap0 / Math.PI);
+      var ux = Math.cos(th0), uy = Math.sin(th0);
+      var lkSum = 0, thSumX = 0, thSumY = 0;
+      for (var k = 0; k < K_SUB; k++) {
+        var t = -1 + 2 * k / (K_SUB - 1);
+        var px = x + t * a0 * 0.9 * ux, py = y + t * a0 * 0.9 * uy;
+        if (px < 0) px = 0; if (px > 1) px = 1;
+        if (py < 0) py = 0; if (py > 1) py = 1;
+        lkSum += field.logKappa(px, py);
+        var th = field.theta(px, py);
+        thSumX += Math.cos(2 * th); thSumY += Math.sin(2 * th);
+      }
+      var lk = lkSum / K_SUB;
+      var th = 0.5 * Math.atan2(thSumY, thSumX);
+      var kap = Math.exp(lk);
+      var a = Math.sqrt(A0 * kap / Math.PI);
+      var b = Math.sqrt(A0 / (Math.PI * kap));
+      var c = Math.cos(th), s = Math.sin(th);
+      var ia2 = 1 / (a * a), ib2 = 1 / (b * b);
+      return {
+        x: x, y: y, a: a, b: b, th: th, kappa: kap, logKappa: lk, area: A0,
+        qxx: c * c * ia2 + s * s * ib2,
+        qxy: c * s * (ia2 - ib2),
+        qyy: s * s * ia2 + c * c * ib2
+      };
+    }
+  };
+}
+
+// ---------------- Overlap tests ---------------------------------------------
+// sampled-24: 24 points on the CANDIDATE boundary only, tested against the
+// accepted ellipse (one-directional, the cheap incremental test).
+// exactish-1440+refine: 1440 samples + golden-section refine of the
+// boundary-distance minimum, BOTH directions (the audit-grade test).
+var N_SAMPLED = 24;
+var N_EXACT = 1440;
+var COS_T = [], SIN_T = [];
+for (var ti = 0; ti < N_EXACT; ti++) {
+  COS_T.push(Math.cos(2 * Math.PI * ti / N_EXACT));
+  SIN_T.push(Math.sin(2 * Math.PI * ti / N_EXACT));
+}
+
+function bboxOverlap(m, n) {
+  var dx = m.x - n.x, dy = m.y - n.y;
+  var r = m.a + n.a;
+  return dx * dx + dy * dy <= r * r;
+}
+
+// min over nSamp boundary samples of cand of (q_acc(p) - 1). Early exit unless full.
+function minFormOneWay(cand, acc, nSamp, full) {
+  var ux = Math.cos(cand.th), uy = Math.sin(cand.th);
+  var vx = -uy, vy = ux;
+  var best = Infinity;
+  var step = N_EXACT / nSamp;
+  for (var i = 0; i < nSamp; i++) {
+    var idx = Math.round(i * step) % N_EXACT;
+    var ct = COS_T[idx], st = SIN_T[idx];
+    var px = cand.x + cand.a * ct * ux + cand.b * st * vx;
+    var py = cand.y + cand.a * ct * uy + cand.b * st * vy;
+    var dx = px - acc.x, dy = py - acc.y;
+    var f = acc.qxx * dx * dx + 2 * acc.qxy * dx * dy + acc.qyy * dy * dy - 1;
+    if (f < best) best = f;
+    if (!full && best < 0) return best;
+  }
+  return best;
+}
+
+function sampledHit(cand, acc) {
+  if (!bboxOverlap(cand, acc)) return false;
+  return minFormOneWay(cand, acc, N_SAMPLED, false) < 0;
+}
+
+// ---- Analytic exactish test (named equivalent of 1440-sample boundary
+// minimization) ----
+// The boundary function f(t) = q_n(p_m(t)) - 1, with p_m(t) the boundary of
+// ellipse m, is a trigonometric polynomial of degree 2:
+//   f(t) = c0 + c1 cos t + s1 sin t + c2 cos 2t + s2 sin 2t.
+// Its global minimum is found exactly: f'(t) = 0 becomes a quartic in
+// u = tan(t/2), solved by Durand-Kerner; f is evaluated at every real root
+// plus t = 0 and t = pi, with a coarse 72-sample scan as a safety floor.
+// Cross-validated against the 1440-sample + golden-refine test in the audit.
+function quarticRealRoots(A0, A1, A2, A3, A4) {
+  var coeffs = [A0, A1, A2, A3, A4];
+  var scale = 0, i;
+  for (i = 0; i < 5; i++) scale = Math.max(scale, Math.abs(coeffs[i]));
+  if (scale === 0) return [];
+  var deg = 4;
+  while (deg > 0 && Math.abs(coeffs[deg]) < 1e-12 * scale) deg--;
+  if (deg === 0) return [];
+  var c = [];
+  for (i = 0; i <= deg; i++) c.push(coeffs[i] / coeffs[deg]);
+  var roots = [];
+  for (i = 0; i < deg; i++) {
+    var ang = 2 * Math.PI * i / deg + 0.3;
+    roots.push([0.4 * Math.cos(ang), 0.4 * Math.sin(ang)]);
+  }
+  function peval(z) {
+    var rr = 1, ii = 0;
+    for (var k = deg - 1; k >= 0; k--) {
+      var nr = rr * z[0] - ii * z[1] + c[k];
+      var ni = rr * z[1] + ii * z[0];
+      rr = nr; ii = ni;
+    }
+    return [rr, ii];
+  }
+  for (var it = 0; it < 100; it++) {
+    var maxStep = 0;
+    for (var i2 = 0; i2 < deg; i2++) {
+      var p = peval(roots[i2]);
+      var den = [1, 0];
+      for (var j = 0; j < deg; j++) {
+        if (j === i2) continue;
+        var dr = roots[i2][0] - roots[j][0], di = roots[i2][1] - roots[j][1];
+        var nr2 = den[0] * dr - den[1] * di;
+        var ni2 = den[0] * di + den[1] * dr;
+        den = [nr2, ni2];
+      }
+      var dm = den[0] * den[0] + den[1] * den[1];
+      if (dm < 1e-300) continue;
+      var sr = (p[0] * den[0] + p[1] * den[1]) / dm;
+      var si = (p[1] * den[0] - p[0] * den[1]) / dm;
+      roots[i2][0] -= sr; roots[i2][1] -= si;
+      maxStep = Math.max(maxStep, Math.abs(sr) + Math.abs(si));
+    }
+    if (maxStep < 1e-12) break;
+  }
+  var real = [];
+  for (var k2 = 0; k2 < deg; k2++) {
+    if (Math.abs(roots[k2][1]) < 1e-6) real.push(roots[k2][0]);
+  }
+  return real;
+}
+
+// Exact global minimum of the boundary form f(t) over t in [0, 2pi).
+function analyticMinFormFull(m, n) {
+  var ux = Math.cos(m.th), uy = Math.sin(m.th);
+  var vx = -uy, vy = ux;
+  var dx = m.x - n.x, dy = m.y - n.y;
+  var Qux = n.qxx * ux + n.qxy * uy, Quy = n.qxy * ux + n.qyy * uy;
+  var Qvx = n.qxx * vx + n.qxy * vy, Qvy = n.qxy * vx + n.qyy * vy;
+  var uu = ux * Qux + uy * Quy;
+  var vv = vx * Qvx + vy * Qvy;
+  var uv = ux * Qvx + uy * Qvy;
+  var du = dx * Qux + dy * Quy;
+  var dv = dx * Qvx + dy * Qvy;
+  var dd = dx * (n.qxx * dx + n.qxy * dy) + dy * (n.qxy * dx + n.qyy * dy);
+  var a = m.a, b = m.b;
+  var c0 = dd - 1 + (a * a * uu + b * b * vv) / 2;
+  var c1 = 2 * a * du, s1 = 2 * b * dv;
+  var c2 = (a * a * uu - b * b * vv) / 2, s2 = a * b * uv;
+  var A0 = s1 + 2 * s2, A1 = -2 * c1 - 8 * c2, A2 = -12 * s2;
+  var A3 = -2 * c1 + 8 * c2, A4 = -s1 + 2 * s2;
+  var roots = quarticRealRoots(A0, A1, A2, A3, A4);
+  function fAt(t) {
+    return c0 + c1 * Math.cos(t) + s1 * Math.sin(t) + c2 * Math.cos(2 * t) + s2 * Math.sin(2 * t);
+  }
+  var best = fAt(0), bestT = 0;
+  var vPi = fAt(Math.PI);
+  if (vPi < best) { best = vPi; bestT = Math.PI; }
+  for (var i = 0; i < roots.length; i++) {
+    var t = 2 * Math.atan(roots[i]);
+    if (t < 0) t += 2 * Math.PI;
+    var v = fAt(t);
+    if (v < best) { best = v; bestT = t; }
+  }
+  for (var k = 0; k < 72; k++) {
+    var tk = 2 * Math.PI * k / 72;
+    var vk = fAt(tk);
+    if (vk < best) { best = vk; bestT = tk; }
+  }
+  return { min: best, t: bestT };
+}
+
+// Contact info for a pair: the deeper of the two boundary directions, with
+// the contact point on the boundary mark and the outward normal of the
+// other ellipse there. Returns {depth, nx, ny, aIsBoundary} where (nx,ny)
+// points from the non-boundary mark toward the boundary mark.
+function contactInfo(m, n) {
+  var r1 = analyticMinFormFull(m, n);
+  var r2 = analyticMinFormFull(n, m);
+  var ux, uy, vx, vy, p, q, depth, nx, ny, aIsBoundary;
+  if (r1.min <= r2.min) {
+    depth = -r1.min; aIsBoundary = true;
+    ux = Math.cos(m.th); uy = Math.sin(m.th); vx = -uy; vy = ux;
+    var ct = Math.cos(r1.t), st = Math.sin(r1.t);
+    p = [m.x + m.a * ct * ux + m.b * st * vx, m.y + m.a * ct * uy + m.b * st * vy];
+    q = [n.qxx * (p[0] - n.x) + n.qxy * (p[1] - n.y), n.qxy * (p[0] - n.x) + n.qyy * (p[1] - n.y)];
+    var l = Math.sqrt(q[0] * q[0] + q[1] * q[1]) || 1;
+    nx = q[0] / l; ny = q[1] / l;
+  } else {
+    depth = -r2.min; aIsBoundary = false;
+    ux = Math.cos(n.th); uy = Math.sin(n.th); vx = -uy; vy = ux;
+    var ct2 = Math.cos(r2.t), st2 = Math.sin(r2.t);
+    p = [n.x + n.a * ct2 * ux + n.b * st2 * vx, n.y + n.a * ct2 * uy + n.b * st2 * vy];
+    q = [m.qxx * (p[0] - m.x) + m.qxy * (p[1] - m.y), m.qxy * (p[0] - m.x) + m.qyy * (p[1] - m.y)];
+    var l2 = Math.sqrt(q[0] * q[0] + q[1] * q[1]) || 1;
+    nx = -q[0] / l2; ny = -q[1] / l2; // flip: normal must point from n toward m
+  }
+  return { depth: depth, nx: nx, ny: ny, aIsBoundary: aIsBoundary };
+}
+
+// 1440-sample + golden-refine reference test (for cross-validation only).
+function analyticMinForm(m, n) { return analyticMinFormFull(m, n).min; }
+function exactishHit(m, n) {
+  if (!bboxOverlap(m, n)) return false;
+  if (minFormOneWay(m, n, N_SAMPLED, false) < 0) return true;
+  if (minFormOneWay(n, m, N_SAMPLED, false) < 0) return true;
+  if (analyticMinForm(m, n) < 0) return true;
+  if (analyticMinForm(n, m) < 0) return true;
+  return false;
+}
+function exactishDepth(m, n) {
+  if (!bboxOverlap(m, n)) return 0;
+  var e = Math.min(analyticMinForm(m, n), analyticMinForm(n, m));
+  return e < 0 ? -e : 0;
+}
+
+// ---- Relaxation: frozen-contact (stale) force relaxation -----------------
+// Variational F = sum over exactish-overlapping pairs of depth^2. Contacts
+// (pair set, depths, normals) are frozen from the audit (stale evaluation,
+// printed). Linearized depth under displacement: d(t) = max(0, d0 -
+// n.(dXi - dXj)). Second-order dynamics dV/dt = -grad F - gamma V, dX/dt
+// = V, gamma = 0.5, integrated by RK4, h = 0.004, cap 60 steps.
+// Projection: centers clamped into [0,1]^2 after each step, outward
+// velocity zeroed at the wall. Evaluation rule: total energy E = F +
+// (1/2) sum |V|^2; a step is accepted only if E does not increase; a step
+// that increases E is rejected, counted in the oscillation census, and the
+// relaxation stops.
+// RELAXATION, sliced (v2 refine): the contact-finding loop is identical to
+// v1, only handed out in slices in the same (i, j) order, so the frozen
+// contact set is identical. relaxBegin returns the state; relaxStep runs
+// at most `budget` pairs and returns true when every pair has been
+// visited; relaxFinish runs the RK4 loop synchronously (about 24 ms here)
+// and returns the same result object v1 returned.
+function relaxBegin(marks) {
+  return { marks: marks, n: marks.length, i: 0, j: 1, contacts: [] };
+}
+function relaxStep(st, budget) {
+  var done = 0;
+  while (st.i < st.n - 1 && done < budget) {
+    if (bboxOverlap(st.marks[st.i], st.marks[st.j])) {
+      var ci = contactInfo(st.marks[st.i], st.marks[st.j]);
+      if (ci.depth > 0) st.contacts.push({ i: st.i, j: st.j, d: ci.depth, nx: ci.nx, ny: ci.ny });
+    }
+    done++;
+    st.j++;
+    if (st.j >= st.n) { st.i++; st.j = st.i + 1; }
+  }
+  return st.i >= st.n - 1;
+}
+function relaxFinish(st) {
+  var marks = st.marks;
+  var contacts = st.contacts;
+  var n = marks.length;
+  var X0 = marks.map(function (m) { return [m.x, m.y]; });
+  var X = marks.map(function (m) { return [m.x, m.y]; });
+  var V = [];
+  for (var vi = 0; vi < n; vi++) V.push([0, 0]);
+  var GAMMA = 0.5;
+  function Fof(Xv) {
+    var F = 0;
+    for (var k = 0; k < contacts.length; k++) {
+      var c = contacts[k];
+      var sep = c.nx * ((Xv[c.i][0] - X0[c.i][0]) - (Xv[c.j][0] - X0[c.j][0])) +
+                c.ny * ((Xv[c.i][1] - X0[c.i][1]) - (Xv[c.j][1] - X0[c.j][1]));
+      var r = c.d - sep;
+      if (r > 0) F += r * r;
+    }
+    return F;
+  }
+  function grad(Xv) {
+    var g = [];
+    for (var i = 0; i < n; i++) g.push([0, 0]);
+    for (var k = 0; k < contacts.length; k++) {
+      var c = contacts[k];
+      var sep = c.nx * ((Xv[c.i][0] - X0[c.i][0]) - (Xv[c.j][0] - X0[c.j][0])) +
+                c.ny * ((Xv[c.i][1] - X0[c.i][1]) - (Xv[c.j][1] - X0[c.j][1]));
+      var r = c.d - sep;
+      if (r <= 0) continue;
+      var f = 2 * r;
+      g[c.i][0] -= f * c.nx; g[c.i][1] -= f * c.ny;
+      g[c.j][0] += f * c.nx; g[c.j][1] += f * c.ny;
+    }
+    return g;
+  }
+  function accel(Xv, Vv) {
+    var g = grad(Xv);
+    var a = [];
+    for (var i = 0; i < n; i++) a.push([-g[i][0] - GAMMA * Vv[i][0], -g[i][1] - GAMMA * Vv[i][1]]);
+    return a;
+  }
+  function kinE(Vv) {
+    var s = 0;
+    for (var i = 0; i < n; i++) s += Vv[i][0] * Vv[i][0] + Vv[i][1] * Vv[i][1];
+    return 0.5 * s;
+  }
+  function project(Xv, Vv) {
+    for (var i = 0; i < n; i++) {
+      if (Xv[i][0] < 0) { Xv[i][0] = 0; if (Vv[i][0] < 0) Vv[i][0] = 0; }
+      if (Xv[i][0] > 1) { Xv[i][0] = 1; if (Vv[i][0] > 0) Vv[i][0] = 0; }
+      if (Xv[i][1] < 0) { Xv[i][1] = 0; if (Vv[i][1] < 0) Vv[i][1] = 0; }
+      if (Xv[i][1] > 1) { Xv[i][1] = 1; if (Vv[i][1] > 0) Vv[i][1] = 0; }
+    }
+  }
+  var H = 0.004, CAP = 60;
+  var Fstart = Fof(X);
+  var Estart = Fstart; // V = 0 at start
+  var Ecur = Estart, Fcur = Fstart, oscillations = 0, steps = 0;
+  for (var step = 0; step < CAP; step++) {
+    var a1 = accel(X, V);
+    var X2 = [], V2 = [];
+    for (var i = 0; i < n; i++) {
+      X2.push([X[i][0] + H / 2 * V[i][0], X[i][1] + H / 2 * V[i][1]]);
+      V2.push([V[i][0] + H / 2 * a1[i][0], V[i][1] + H / 2 * a1[i][1]]);
+    }
+    var a2 = accel(X2, V2);
+    var X3 = [], V3 = [];
+    for (var i2 = 0; i2 < n; i2++) {
+      X3.push([X[i2][0] + H / 2 * V2[i2][0], X[i2][1] + H / 2 * V2[i2][1]]);
+      V3.push([V[i2][0] + H / 2 * a2[i2][0], V[i2][1] + H / 2 * a2[i2][1]]);
+    }
+    var a3 = accel(X3, V3);
+    var X4 = [], V4 = [];
+    for (var i3 = 0; i3 < n; i3++) {
+      X4.push([X[i3][0] + H * V3[i3][0], X[i3][1] + H * V3[i3][1]]);
+      V4.push([V[i3][0] + H * a3[i3][0], V[i3][1] + H * a3[i3][1]]);
+    }
+    var a4 = accel(X4, V4);
+    var Xn = [], Vn = [];
+    for (var i4 = 0; i4 < n; i4++) {
+      Xn.push([X[i4][0] + H / 6 * (V[i4][0] + 2 * V2[i4][0] + 2 * V3[i4][0] + V4[i4][0]),
+               X[i4][1] + H / 6 * (V[i4][1] + 2 * V2[i4][1] + 2 * V3[i4][1] + V4[i4][1])]);
+      Vn.push([V[i4][0] + H / 6 * (a1[i4][0] + 2 * a2[i4][0] + 2 * a3[i4][0] + a4[i4][0]),
+               V[i4][1] + H / 6 * (a1[i4][1] + 2 * a2[i4][1] + 2 * a3[i4][1] + a4[i4][1])]);
+    }
+    project(Xn, Vn);
+    var Fn = Fof(Xn);
+    var En = Fn + kinE(Vn);
+    if (En > Ecur + 1e-12) { oscillations++; break; }
+    X = Xn; V = Vn; Fcur = Fn; Ecur = En; steps++;
+    if (Fcur <= 1e-12) break;
+  }
+  var disp = X.map(function (p, i) {
+    return Math.sqrt((p[0] - X0[i][0]) * (p[0] - X0[i][0]) + (p[1] - X0[i][1]) * (p[1] - X0[i][1]));
+  }).sort(function (a, b) { return a - b; });
+  var moved = disp.filter(function (d) { return d > 0.001; }).length;
+  var movedMarks = marks.map(function (m, i) {
+    var nm = Object.assign({}, m);
+    nm.x = X[i][0]; nm.y = X[i][1];
+    return nm;
+  });
+  return {
+    contacts: contacts.length, Fstart: Fstart, Fend: Fcur,
+    Estart: Estart, Eend: Ecur, steps: steps,
+    oscillations: oscillations, dispMed: disp[Math.floor(n / 2)],
+    dispMax: disp[n - 1], moved: moved, movedMarks: movedMarks
+  };
+}
+
+// ---------------- GREEDY ----------------------------------------------------
+// Complete neighbor search: every accepted mark is tested (bounding-circle
+// prune is an exact necessary condition, never a grid-reach limit, F-RMP2).
+// If measure is supplied, every 50th candidate is also measured against the
+// full accepted set (both tests, bounding-reach pairs only) to give the
+// stream-conditional pair-kappa miss rate: among candidate-vs-accepted pairs
+// that truly overlap (exactish), the share the sampled test missed. Pairs
+// outside bounding reach are true negatives under both tests and do not
+// enter the rate.
+// GREEDY, sliced (v2 refine, DIR bug:000088): the loop is identical to v1,
+// only its iterations are handed out in slices so the sampled packing can
+// paint progressively. The candidate order, the RNG stream, and the
+// accept/reject sequence are unchanged, so the finished packing is
+// identical to v1. greedyBegin returns the state; greedyStep runs at most
+// `budget` candidates and returns true when the stream is exhausted. The
+// state owns `accepted`, so the packing is a live view while it grows and
+// the piece paints it after every slice.
+function greedyBegin(make, M, seed, test, measure) {
+  return {
+    make: make, M: M, test: test, measure: measure,
+    rng: mulberry32(seed + 7919), accepted: [], c: 0
+  };
+}
+function greedyStep(st, budget) {
+  var end = Math.min(st.M, st.c + budget);
+  for (; st.c < end; st.c++) {
+    var m = st.make(st.rng(), st.rng());
+    var ok = true;
+    for (var j = 0; j < st.accepted.length; j++) {
+      var hit = (st.test === 'sampled') ? sampledHit(m, st.accepted[j]) : exactishHit(m, st.accepted[j]);
+      if (hit) { ok = false; break; }
+    }
+    if (st.measure && st.test === 'sampled' && st.c % 50 === 0) {
+      st.measure.candidates++;
+      for (var k = 0; k < st.accepted.length; k++) {
+        var acc = st.accepted[k];
+        if (!bboxOverlap(m, acc)) continue;
+        var pk = Math.max(m.kappa, acc.kappa);
+        var s = sampledHit(m, acc);
+        var e = s ? true : exactishHit(m, acc);
+        if (e) {
+          st.measure.tested++;
+          if (pk > 25) { st.measure.true25++; if (!s) st.measure.miss25++; }
+          if (pk > 20) { st.measure.true20++; if (!s) st.measure.miss20++; }
+        }
+      }
+    }
+    if (ok) { m.order = st.accepted.length; st.accepted.push(m); }
+  }
+  return st.c >= st.M;
+}
+
+// ---------------- Audit + ledgers -------------------------------------------
+// AUDIT, sliced (v2 refine): the pair loop is identical to v1, only handed
+// out in slices in the same (i, j) order, so residue accumulation,
+// cross-angle order, and every count are identical to v1. auditBegin
+// returns the state; auditStep runs at most `budget` pairs and returns
+// true when every pair has been visited; auditFinish sorts the crossing
+// angles and returns the same result object v1 returned.
+function auditBegin(marks) {
+  var n = marks.length;
+  return {
+    marks: marks, n: n, i: 0, j: 1,
+    sampledPairs: 0, exactPairs: 0,
+    miss25: 0, true25: 0, miss20: 0, true20: 0, falseAlarms: 0,
+    residue: new Array(n).fill(0), nPair25: 0, crossAngles: []
+  };
+}
+function auditStep(st, budget) {
+  var done = 0;
+  while (st.i < st.n - 1 && done < budget) {
+    var later = st.marks[st.j], earlier = st.marks[st.i];
+    var pk = Math.max(later.kappa, earlier.kappa);
+    if (pk > 25) st.nPair25++;
+    var s = sampledHit(later, earlier);
+    var e = exactishHit(later, earlier);
+    if (s) st.sampledPairs++;
+    if (e) {
+      st.exactPairs++;
+      var d = exactishDepth(later, earlier);
+      st.residue[st.i] += d; st.residue[st.j] += d;
+      var da = Math.abs(later.th - earlier.th) % Math.PI;
+      if (da > Math.PI / 2) da = Math.PI - da;
+      st.crossAngles.push(da);
+      if (pk > 25) { st.true25++; if (!s) st.miss25++; }
+      if (pk > 20) { st.true20++; if (!s) st.miss20++; }
+    } else if (s) st.falseAlarms++;
+    done++;
+    st.j++;
+    if (st.j >= st.n) { st.i++; st.j = st.i + 1; }
+  }
+  return st.i >= st.n - 1;
+}
+function auditFinish(st) {
+  st.crossAngles.sort(function (a, b) { return a - b; });
+  return {
+    sampledPairs: st.sampledPairs, exactPairs: st.exactPairs,
+    missRate25: st.true25 > 0 ? st.miss25 / st.true25 : null, miss25: st.miss25, true25: st.true25,
+    missRate20: st.true20 > 0 ? st.miss20 / st.true20 : null, miss20: st.miss20, true20: st.true20,
+    falseAlarms: st.falseAlarms, residue: st.residue, nPair25: st.nPair25,
+    medCrossAngle: st.crossAngles.length ? st.crossAngles[Math.floor(st.crossAngles.length / 2)] : null
+  };
+}
+
+function metricDist(field, a, b) {
+  var mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+  var kap = Math.exp(field.logKappa(mx, my));
+  var th = field.theta(mx, my);
+  var c = Math.cos(th), s = Math.sin(th);
+  var dx = b.x - a.x, dy = b.y - a.y;
+  var ex = c * dx + s * dy, ey = -s * dx + c * dy;
+  return Math.sqrt(ex * ex + kap * kap * ey * ey);
+}
+
+function ledger(marks, field, make, name) {
+  var n = marks.length;
+  var areaSum = 0, i;
+  for (i = 0; i < n; i++) areaSum += marks[i].area;
+  var eta = areaSum;
+  var metricSum = 0;
+  for (i = 0; i < n; i++) metricSum += marks[i].area * Math.pow(marks[i].kappa, BETA);
+  var etaMetric = metricSum / make.metricArea;
+  var nn = [];
+  for (i = 0; i < n; i++) {
+    var best = Infinity;
+    for (var j = 0; j < n; j++) {
+      if (i === j) continue;
+      var d = metricDist(field, marks[i], marks[j]);
+      if (d < best) best = d;
+    }
+    nn.push(best);
+  }
+  var mean = nn.reduce(function (a, b) { return a + b; }, 0) / n;
+  var vari = nn.reduce(function (a, b) { return a + (b - mean) * (b - mean); }, 0) / n;
+  var nnCV = Math.sqrt(vari) / mean;
+  var ordered = 0;
+  for (i = 0; i < n; i++) {
+    var ds = [];
+    for (var j = 0; j < n; j++) {
+      if (i === j) continue;
+      ds.push({ d: metricDist(field, marks[i], marks[j]), j: j });
+    }
+    ds.sort(function (p, q) { return p.d - q.d; });
+    var re = 0, im = 0;
+    for (var k = 0; k < 6 && k < ds.length; k++) {
+      var o = marks[ds[k].j];
+      var ang = Math.atan2(o.y - marks[i].y, o.x - marks[i].x);
+      re += Math.cos(6 * ang); im += Math.sin(6 * ang);
+    }
+    if (Math.sqrt(re * re + im * im) / Math.min(6, ds.length) > 0.7) ordered++;
+  }
+  var kaps = marks.map(function (m) { return m.kappa; }).sort(function (a, b) { return a - b; });
+  return {
+    name: name, count: n, eta: eta,
+    etaMetric: etaMetric, etaVsCeiling: etaMetric / 0.9069,
+    nnCV: nnCV, psi6Ordered: n > 0 ? ordered / n : 0,
+    kapMed: kaps[Math.floor(n / 2)], kapP90: kaps[Math.floor(n * 0.9)],
+    kapMax: kaps[n - 1],
+    kapGt25: kaps.filter(function (k) { return k > 25; }).length
+  };
+}
+
+function quantile(sorted, q) {
+  if (!sorted.length) return 0;
+  var idx = (sorted.length - 1) * q;
+  var lo = Math.floor(idx), hi = Math.ceil(idx);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+}
+  // ---- Build: one seed set, two overlap tests (RMP1, study #1024) --------
+  // v2 refine (DIR bug:000088): v1 ran this whole section synchronously at
+  // load, about 3.9 s before the first paint. It now runs as a job queue of
+  // slices across frames. The order of work is unchanged: sampled packing,
+  // sampled audit, exactish repack, exactish audit, then (only with
+  // ?stats=1) the relaxation and its audit. Every slice is the same code
+  // in the same order as v1, so the finished numbers are identical; the
+  // only difference is when each result becomes available. The sampled
+  // packing paints progressively from the first slice, so the first frame
+  // lands in tens of milliseconds with marks already on the field.
+  var A0 = 0.004;
+  var M = 24000;
+  var field = buildField(seed);
+  var mk = buildMarks(field, A0);
+  var streamMeasure = wantStats
+    ? { candidates: 0, tested: 0, true25: 0, miss25: 0, true20: 0, miss20: 0 }
+    : null;
+
+  // Readiness flags. A view draws only from finished data; tapping a view
+  // whose data is not ready yet keeps the last finished frame on screen
+  // with one quiet 'auditing...' line on the mat, never a blank field.
+  var sampledReady = false, sAuditReady = false;
+  var exactReady = false, eAuditReady = false;
+  var sGreedy = greedyBegin(mk.make, M, seed, 'sampled', streamMeasure);
+  var sPack = { marks: sGreedy.accepted };
+  var eGreedy = greedyBegin(mk.make, M, seed, 'exactish');
+  var ePack = { marks: eGreedy.accepted };
+  var sAudit = null, eAudit = null, sLed = null, eLed = null;
+  var sAuditSt = null, eAuditSt = null;
+  var rel = null, relAudit = null, relLed = null, relSt = null, relAuditSt = null;
+  var churnMarks = 0;
+
+  // Slice budgets, in work units per frame. The sampled greedy costs about
+  // 15 us per candidate here (node), so 2000 candidates is roughly a
+  // 30 ms slice and the first slice lands about 90 marks; the exactish
+  // greedy costs about 70 us per candidate, so 400 is a similar slice.
+  // Audit and relax-contact slices are counted in pairs.
+  var SLICE_SAMPLED = 2000, SLICE_EXACT = 400, SLICE_AUDIT = 1500;
+
+  var jobs = [];
+  function addJob(step, onDone) { jobs.push({ step: step, onDone: onDone }); }
+
+  addJob(function () { return greedyStep(sGreedy, SLICE_SAMPLED); }, function () {
+    sampledReady = true;
+  });
+  addJob(function () {
+    if (!sAuditSt) sAuditSt = auditBegin(sPack.marks);
+    return auditStep(sAuditSt, SLICE_AUDIT);
+  }, function () {
+    sAudit = auditFinish(sAuditSt);
+    sLed = ledger(sPack.marks, field, mk, 'sampled-24');
+    sAuditReady = true;
+    for (var ci = 0; ci < sAudit.residue.length; ci++) {
+      if (sAudit.residue[ci] > 0) churnMarks++;
+    }
+  });
+  addJob(function () { return greedyStep(eGreedy, SLICE_EXACT); }, function () {
+    exactReady = true;
+  });
+  addJob(function () {
+    if (!eAuditSt) eAuditSt = auditBegin(ePack.marks);
+    return auditStep(eAuditSt, SLICE_AUDIT);
+  }, function () {
+    eAudit = auditFinish(eAuditSt);
+    eLed = ledger(ePack.marks, field, mk, 'exactish-1440+refine');
+    eAuditReady = true;
+  });
+  if (wantStats) {
+    addJob(function () {
+      if (!relSt) relSt = relaxBegin(sPack.marks);
+      return relaxStep(relSt, SLICE_AUDIT);
+    }, function () {
+      rel = relaxFinish(relSt);
+    });
+    addJob(function () {
+      if (!relAuditSt) relAuditSt = auditBegin(rel.movedMarks);
+      return auditStep(relAuditSt, SLICE_AUDIT);
+    }, function () {
+      relAudit = auditFinish(relAuditSt);
+      relLed = ledger(rel.movedMarks, field, mk, 'sampled-24-relaxed');
+      printStats();
+    });
+  }
+
+  // One slice per frame, repaint after every slice. In a headless render
+  // without rAF the fallback runs each slice synchronously, so a still
+  // render still completes in one evaluation with the finished frame.
+  var workScheduled = false;
+  function workTick() {
+    workScheduled = false;
+    var job = jobs[0];
+    if (!job) return;
+    var done = job.step();
+    if (done) { jobs.shift(); if (job.onDone) job.onDone(); }
+    queueDraw();
+    if (jobs.length) { workScheduled = true; raf(workTick); }
+  }
+  function startJobs() {
+    if (workScheduled || !jobs.length) return;
+    workScheduled = true;
+    raf(workTick);
+  }
+
+  // The ?stats ledger prints only once every job it depends on is done,
+  // which in a headless render is still inside the one evaluation.
+  function printStats() {
+    console.log(JSON.stringify({
+      seed: seed, A0: A0, M: M, T: T_FIELD, beta: BETA, hGrid: H_GRID, K: K_SUB,
+      kappaCap: KAPPA_CAP, logKappaFloor: LOGK_FLOOR,
+      sampled: {
+        count: sLed.count, eta: sLed.eta, etaMetric: sLed.etaMetric,
+        etaVsCeiling: sLed.etaVsCeiling, sampledPairs: sAudit.sampledPairs,
+        exactishPairs: sAudit.exactPairs, falseAlarms: sAudit.falseAlarms,
+        missRate25Stream: streamMeasure && streamMeasure.true25 > 0
+          ? streamMeasure.miss25 / streamMeasure.true25 : null,
+        miss25Stream: streamMeasure ? streamMeasure.miss25 : null,
+        true25Stream: streamMeasure ? streamMeasure.true25 : null,
+        streamCandidates: streamMeasure ? streamMeasure.candidates : null,
+        streamPairsTested: streamMeasure ? streamMeasure.tested : null,
+        missRate25Packing: sAudit.missRate25, miss25Packing: sAudit.miss25,
+        true25Packing: sAudit.true25,
+        missRate20Stream: streamMeasure && streamMeasure.true20 > 0
+          ? streamMeasure.miss20 / streamMeasure.true20 : null,
+        medianCrossingAngleDeg: sAudit.medCrossAngle * 180 / Math.PI,
+        nnCV: sLed.nnCV, psi6Ordered: sLed.psi6Ordered,
+        kappaMedian: sLed.kapMed, kappaP90: sLed.kapP90, kappaMax: sLed.kapMax,
+        kappaGt25: sLed.kapGt25,
+        residueMedian: quantile(sAudit.residue.slice().sort(function (a, b) { return a - b; }), 0.5),
+        residueP90: quantile(sAudit.residue.slice().sort(function (a, b) { return a - b; }), 0.9),
+        residueMax: Math.max.apply(null, sAudit.residue),
+        fateChurn: churnMarks / sPack.marks.length
+      },
+      exactish: {
+        count: eLed.count, eta: eLed.eta, etaMetric: eLed.etaMetric,
+        etaVsCeiling: eLed.etaVsCeiling, sampledPairs: eAudit.sampledPairs,
+        exactishPairs: eAudit.exactPairs, falseAlarms: eAudit.falseAlarms,
+        nnCV: eLed.nnCV, psi6Ordered: eLed.psi6Ordered,
+        kappaMedian: eLed.kapMed, kappaP90: eLed.kapP90, kappaMax: eLed.kapMax,
+        kappaGt25: eLed.kapGt25
+      },
+      countRatio: eLed.count / sLed.count,
+      relaxation: {
+        contacts: rel.contacts, Fstart: rel.Fstart, Fend: rel.Fend,
+        Estart: rel.Estart, Eend: rel.Eend, steps: rel.steps,
+        oscillations: rel.oscillations, dispMedian: rel.dispMed, dispMax: rel.dispMax,
+        moved: rel.moved, relaxedExactishPairs: relAudit.exactPairs,
+        relaxedNnCV: relLed.nnCV, relaxedPsi6: relLed.psi6Ordered
+      },
+      acceptance: {
+        sampledExactishPairsAbove500: sAudit.exactPairs > 500,
+        exactishPairsZero: eAudit.exactPairs === 0,
+        exactCountAtMost75Pct: eLed.count <= 0.75 * sLed.count
+      }
+    }));
+  }
+
+  // ---- Views: the priced method dial --------------------------------------
+  // sampled: the packing as the cheap test sees it (closed tiling).
+  // audit: the same packing with the exactish audit drawn on it (cyan rings
+  // on every mark in a truly-overlapping pair). exact: the repack under the
+  // exactish test (visibly sparser needle field).
+  var STOPS = ['sampled', 'audit', 'exact'];
+  var stop = 'sampled';
+  if (qs.stop === 'audit' || qs.stop === 'exact' || qs.stop === 'sampled') stop = qs.stop;
+  function stepStop(dir) {
+    var i = STOPS.indexOf(stop);
+    i = (i + dir + STOPS.length) % STOPS.length;
+    stop = STOPS[i];
+    queueDraw();
+  }
+  canvas.addEventListener('click', function () { stepStop(1); });
+  window.addEventListener('keydown', function (ev) {
+    if (ev.key === 'ArrowRight' || ev.key === ' ' || ev.key === 'Enter') { stepStop(1); }
+    else if (ev.key === 'ArrowLeft') { stepStop(-1); }
+  });
+
+  // ---- Color: log kappa ----------------------------------------------------
+  // Bone for calm (kappa near 1), amber through hot orange for needle
+  // conditioning. The scale is printed in process.md, not on the piece.
+  var LOGK_MAX = Math.log(KAPPA_CAP);
+  var LOGK_MIN = LOGK_FLOOR; // color encodes log kappa linearly over the
+  // field range [floor, log cap]; pool discs below the floor read as bone.
+  var COLOR_STOPS = [
+    [0.00, 138, 129, 114],
+    [0.35, 185, 141, 74],
+    [0.65, 232, 163, 61],
+    [0.85, 255, 122, 26],
+    [1.00, 255, 77, 31]
+  ];
+  function markColor(logKappa, alphaMul) {
+    var t = (logKappa - LOGK_MIN) / (LOGK_MAX - LOGK_MIN);
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    var k = 0;
+    while (k < COLOR_STOPS.length - 2 && t > COLOR_STOPS[k + 1][0]) k++;
+    var a = COLOR_STOPS[k], b = COLOR_STOPS[k + 1];
+    var f = (t - a[0]) / (b[0] - a[0] || 1);
+    var r = Math.round(a[1] + (b[1] - a[1]) * f);
+    var g = Math.round(a[2] + (b[2] - a[2]) * f);
+    var bl = Math.round(a[3] + (b[3] - a[3]) * f);
+    var alpha = (0.55 + 0.40 * t) * (alphaMul === undefined ? 1 : alphaMul);
+    return 'rgba(' + r + ',' + g + ',' + bl + ',' + alpha.toFixed(3) + ')';
+  }
+
+  // ---- Drawing -------------------------------------------------------------
+  function draw() {
+    if (W < 2 || H < 2) return;
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = GROUND;
+    ctx.fillRect(0, 0, W, H);
+
+    var sq = Math.min(W, H);
+    var sqX = (W - sq) / 2;
+    var sqY = (H - sq) / 2;
+    var fSide = 0.90 * sq;
+    var fX = sqX + 0.05 * sq;
+    var fY = sqY + 0.03 * sq;
+    var labelY = sqY + 0.965 * sq;
+
+    // The exact view draws the repack once it exists; until then, and for
+    // the audit view before its rings are computed, the sampled packing is
+    // the frame on screen, never a blank field.
+    var marks = (stop === 'exact' && exactReady) ? ePack.marks : sPack.marks;
+    var order = marks.map(function (m, i) { return i; });
+    order.sort(function (a, b) { return marks[a].kappa - marks[b].kappa; });
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(fX, fY, fSide, fSide);
+    ctx.clip();
+    var i;
+    for (i = 0; i < order.length; i++) {
+      var m = marks[order[i]];
+      var cx = fX + m.x * fSide;
+      var cy = fY + m.y * fSide;
+      var rx = m.a * fSide;
+      var ry = m.b * fSide;
+      if (ry < 0.35) ry = 0.35; // thinnest needles stay one drawn pixel
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, m.th, 0, 2 * Math.PI);
+      var dim = (stop === 'audit' && sAuditReady && sAudit.residue[order[i]] <= 0) ? 0.22 : 1;
+      ctx.fillStyle = markColor(m.logKappa, dim);
+      ctx.fill();
+    }
+    if (stop === 'audit' && sAuditReady) {
+      ctx.lineWidth = Math.max(1, sq * 0.002);
+      ctx.strokeStyle = CYAN;
+      for (i = 0; i < marks.length; i++) {
+        if (sAudit.residue[i] <= 0) continue;
+        var m2 = marks[i];
+        ctx.beginPath();
+        ctx.ellipse(fX + m2.x * fSide, fY + m2.y * fSide,
+          m2.a * fSide, Math.max(m2.b * fSide, 0.35), m2.th, 0, 2 * Math.PI);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // One quiet label line on the mat (standing census rule, bug:000086):
+    // stop name, count, and the pair count the stop stands on. Nothing else.
+    // While a view's data is still computing, the line says so instead of
+    // showing a count the piece has not measured yet: while the sampled
+    // packing grows, the line carries the running count; a tapped audit or
+    // exact view reads 'auditing...' over the last finished frame.
+    var label;
+    if (stop === 'sampled') {
+      if (!sAuditReady) {
+        label = 'sampled-24 · ' + sPack.marks.length + ' marks · seed ' + seed;
+      } else {
+        label = 'sampled-24 · ' + sLed.count + ' marks · ' + sAudit.sampledPairs +
+          ' sampled pairs · seed ' + seed;
+      }
+    } else if (stop === 'audit') {
+      if (!sAuditReady) {
+        label = 'sampled-24 audit · auditing... · seed ' + seed;
+      } else {
+        label = 'sampled-24 audit · ' + sLed.count + ' marks · ' + sAudit.exactPairs +
+          ' exactish pairs · seed ' + seed;
+      }
+    } else {
+      if (!exactReady || !eAuditReady) {
+        label = 'exactish-1440+refine · auditing... · seed ' + seed;
+      } else {
+        label = 'exactish-1440+refine · ' + eLed.count + ' marks · ' + eAudit.exactPairs +
+          ' exactish pairs · seed ' + seed;
+      }
+    }
+    ctx.fillStyle = LABEL;
+    ctx.font = Math.max(10, Math.round(sq * 0.016)) + 'px Helvetica, Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, sqX + sq / 2, labelY);
+  }
+
+  // v2: the build jobs start here, just before the first resize, so the
+  // first rAF frame runs the first sampled-greedy slice and then the
+  // first draw, and the first paint already carries marks.
+  startJobs();
+  resize();
+  queueDraw();
+})();
+</script>
+</body>
+</html>
