@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Resurrected Freeze</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #f5f0e3; }
+  canvas { display: block; }
+  #cap {
+    position: absolute; left: 12px; bottom: 12px; z-index: 2;
+    background: #f5f0e3; color: #292420;
+    font-family: Helvetica, Arial, sans-serif;
+    padding: 7px 10px 8px; border-radius: 2px;
+    max-width: calc(100vw - 24px); box-sizing: border-box;
+  }
+  #cap b { display: block; font-size: 13px; font-weight: bold; letter-spacing: 0.02em; }
+  #cap span { display: block; font-size: 12px; margin-top: 2px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="cap"><b>The Resurrected Freeze</b><span id="dose">Drag across the field to sweep the shutter jitter. Tap the field to step the stops. Tap the ledger to switch raw and sign-paint.</span></div>
+<script>
+(function () {
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+
+  // Query: ?sigma_zeta=<ms> pins a stop; values snap to the nearest of
+  // 0, 0.5, 1, 2, 5. ?mode=raw|paint pins the ring-25 mark (default paint).
+  // ?seed=<int> pins the zeta stream; default seed is fixed, fully
+  // deterministic. ?bare=1 hides the caption (judging sheet frames).
+  // ?still=1 freezes the piece after the pre-roll (judging stills).
+  // ?stats=1 prints the measured ledger numbers as JSON on the console.
+  // Drag across the field sweeps sigma_zeta continuously from 0 to 5 ms
+  // (detents at the stops); the ledger re-rolls, throttled, as it sweeps.
+  var qs = {};
+  (location.search || '').replace(/^\?/, '').split('&').forEach(function (kv) {
+    var p = kv.split('='); if (p[0]) qs[p[0]] = p[1];
+  });
+  var DEFAULT_SEED = 20261262;
+  var seed = (qs.seed !== undefined && qs.seed !== '') ? (parseInt(qs.seed, 10) || 0) : DEFAULT_SEED;
+  var bare = qs.bare === '1';
+  var still = qs.still === '1';
+  var wantStats = qs.stats !== undefined && qs.stats !== '';
+  if (bare) {
+    var cap = document.getElementById('cap');
+    if (cap) cap.style.display = 'none';
+  }
+
+  // Layout-safe pattern (standing requirement from CAL6 on): the first frame
+  // is deferred to requestAnimationFrame after layout, resize() guards
+  // against zero-size layout, and every resize redraws through rAF, so a
+  // late layout size can never leave a blank canvas. In headless renders
+  // without rAF the fallback calls the frame synchronously.
+  var hasRealRaf = (typeof requestAnimationFrame === 'function');
+  var raf = hasRealRaf
+    ? requestAnimationFrame
+    : function (fn) { fn(); };
+
+  var W = 0, H = 0, drawQueued = false;
+  function resize() {
+    var vv = window.visualViewport;
+    var w = Math.round(vv ? vv.width : window.innerWidth);
+    var h = Math.round(vv ? vv.height : window.innerHeight);
+    if (w < 2 || h < 2) return;
+    if (w === W && h === H) return;
+    W = w; H = h;
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    queueDraw();
+  }
+  function queueDraw() {
+    if (drawQueued) return;
+    drawQueued = true;
+    raf(function () { drawQueued = false; draw(0); });
+  }
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+  window.addEventListener('resize', resize);
+  // NOTE: the first frame is scheduled at the END of this IIFE, after every
+  // var assignment below. Scheduling it here would draw before PAPER, INK,
+  // and the sampler are assigned whenever the rAF fallback runs the frame
+  // synchronously (headless renders), leaving the frame blank.
+
+  // Square-composed piece (standing rule from bug:000076): the artwork is a
+  // square of side min(W, H), centered in the viewport. On a phone that
+  // square spans the full width, so the piece reads full-bleed there. The
+  // page ground is the piece's own paper color, so phone and desktop share
+  // one layout.
+  var isPhone = (Math.min(window.screen.width, window.screen.height) < 700) ||
+    (window.innerHeight > window.innerWidth * 1.15);
+  if (isPhone && document.body) document.body.style.background = '#f5f0e3';
+
+  var PAPER = '#f5f0e3';
+  var INK = '#292420';
+
+  // mulberry32: small deterministic PRNG, fixed seed, fixed call order.
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // One standard-normal draw per call (Box-Muller, cos branch only; the sin
+  // branch is discarded so the call order is fixed and simple).
+  function makeZeta(rng) {
+    return function () {
+      var u1 = rng();
+      if (u1 <= 0) u1 = 1e-12;
+      var u2 = rng();
+      return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    };
+  }
+
+  function sinc(x) {
+    if (x === 0) return 1;
+    return Math.sin(Math.PI * x) / (Math.PI * x);
+  }
+
+  // ---- Shutter model (SHJ1, study #1019) ----
+  // A ring pattern cos(theta - 2*pi*f*t), f = 60 Hz, is photographed with a
+  // shutter integrating over [t_n, t_n + tau_n]. Nominal exposure
+  // tau_0 = e/fs = 1/60 s, so f*tau_0 = 1 exactly: the time average is
+  // sinc(f*tau) = 0 at the null, the ring is erased at fixed exposure.
+  // Jitter zeta_n ~ N(0, sigma_zeta) in ms makes tau_n = tau_0 + zeta_n,
+  // so the recorded fundamental is a_n = sinc(1 + 0.06*sigma_zeta*zeta_n).
+  // Near the null a_n ~ +0.06*zeta (ms units): sd(a) ~ 0.06*sigma_zeta,
+  // E|a| ~ 0.06*sqrt(2/pi)*sigma_zeta, and the long-average ghost
+  // E[a] ~ +(f*sigma_zeta)^2 (bias law, m = 1). Tau is clamped below at
+  // 0.2 ms (printed in the ledger).
+  var FS = 60;                 // sampling rate, Hz
+  var TAU0_MS = 1000 / FS;     // nominal exposure, 16.6667 ms
+  var TAU_CLAMP_MS = 0.2;      // tau floor, printed in the ledger
+  var FREQ = 60;               // temporal frequency of ring 25, Hz
+  var K = 40;                  // angular samples around ring 25 for the LSQ
+  var SUB = 128;               // substeps in the exposure integration
+  var PRE_ROLL = 400;          // frames simulated at load before first display
+  var NTRACE = 24;             // frames shown in the tau/amplitude combs
+
+  function amplitudeAnalytic(tauMs) {
+    var tau = Math.max(tauMs, TAU_CLAMP_MS);
+    return sinc(FREQ * tau / 1000);
+  }
+
+  // The piece's own sampler: substep integration over [t_n, t_n + tau_n] at
+  // K angles, then an LSQ fit of the fundamental. Returns the signed
+  // amplitude a_n = sign(sinc(f*tau_n)) * |LSQ magnitude| (survivor-LSQ
+  // fundamental with true-tau sign state), plus the magnitude and the
+  // survivor flag. A frame survives when its magnitude clears the gate
+  // (a tenth of the predicted sd, floor 0.001); the sign state updates
+  // only on survivors (F-SHJ3: no sign without the survivor gate).
+  function sampleFrame(zeta, sigmaMs, n, sdExact) {
+    var tauMs = Math.max(TAU0_MS + sigmaMs * zeta, TAU_CLAMP_MS);
+    var clamped = (TAU0_MS + sigmaMs * zeta) < TAU_CLAMP_MS;
+    var tauS = tauMs / 1000;
+    var tN = n / FS;
+    // Substep integration: v_j = mean over S midpoint samples of
+    // cos(theta_j - 2*pi*f*(t_n + (s+0.5)*tau/S)).
+    var c0 = 0, s0 = 0, j, s;
+    for (j = 0; j < K; j++) {
+      var th = 2 * Math.PI * j / K;
+      var acc = 0;
+      for (s = 0; s < SUB; s++) {
+        var t = tN + (s + 0.5) * tauS / SUB;
+        acc += Math.cos(th - 2 * Math.PI * FREQ * t);
+      }
+      var v = acc / SUB;
+      c0 += v * Math.cos(th);
+      s0 += v * Math.sin(th);
+    }
+    var mag = Math.sqrt(c0 * c0 + s0 * s0) * (2 / K);
+    var sign = amplitudeAnalytic(tauMs) >= 0 ? 1 : -1;
+    var a = sign * mag;
+    var gate = Math.max(0.1 * sdExact, 0.001);
+    var survived = mag >= gate;
+    return { a: a, mag: mag, tauMs: tauMs, clamped: clamped, survived: survived, sign: survived ? sign : 0 };
+  }
+
+  // Exact-integral predictions by Simpson quadrature over zeta ~ N(0,1):
+  // sd, mean|a|, P(|a| > 0.05), ghost E[a]. The tau clamp is included.
+  function exactPredictions(sigmaMs) {
+    var NQ = 4001, lo = -8, hi = 8, h = (hi - lo) / (NQ - 1);
+    var m0 = 0, m1 = 0, m2 = 0, p = 0, ma = 0, i;
+    for (i = 0; i < NQ; i++) {
+      var z = lo + i * h;
+      var w = Math.exp(-0.5 * z * z) / Math.sqrt(2 * Math.PI);
+      var tauMs = Math.max(TAU0_MS + sigmaMs * z, TAU_CLAMP_MS);
+      var a = amplitudeAnalytic(tauMs);
+      var wt = (i === 0 || i === NQ - 1) ? 1 : ((i % 2 === 0) ? 2 : 4);
+      var dw = w * wt * h / 3;
+      m0 += dw;
+      m1 += dw * a;
+      m2 += dw * a * a;
+      ma += dw * Math.abs(a);
+      if (Math.abs(a) > 0.05) p += dw;
+    }
+    var mean = m1 / m0;
+    var vari = m2 / m0 - mean * mean;
+    return {
+      sd: Math.sqrt(Math.max(vari, 0)),
+      meanAbs: ma / m0,
+      pGt005: p / m0,
+      ghost: mean
+    };
+  }
+
+  // ---- Dials: sigma_zeta stops and the sign-paint toggle ----
+  var STOPS = [0, 0.5, 1, 2, 5];
+  var DEFAULT_SIGMA_ZETA = 5;
+  function nearestStop(v) {
+    var best = STOPS[0], bd = Math.abs(v - STOPS[0]), i;
+    for (i = 1; i < STOPS.length; i++) {
+      var d = Math.abs(v - STOPS[i]);
+      if (d < bd) { bd = d; best = STOPS[i]; }
+    }
+    return best;
+  }
+  function sigmaValue() {
+    if (qs.sigma_zeta !== undefined && qs.sigma_zeta !== '') {
+      var v = parseFloat(qs.sigma_zeta);
+      if (isFinite(v)) return nearestStop(v);
+    }
+    return DEFAULT_SIGMA_ZETA;
+  }
+  var sigma = sigmaValue();
+  var mode = (qs.mode === 'raw') ? 'raw' : 'paint';
+  // Drag state: sigmaTarget is where the pointer is, sigma is where the
+  // ledger was last rolled. The two meet on a throttled re-roll while
+  // sweeping and on a final roll at release, so the field and the ledger
+  // always show one rolled sigma together.
+  var sigmaTarget = sigma;
+  var rolledSigma = sigma;
+  var lastRollAt = 0;
+  var dragging = false;
+
+  var predCache = {};
+  function predictions(sig) {
+    var key = String(sig);
+    if (!predCache[key]) {
+      var p = exactPredictions(sig);
+      p.ghostLaw = Math.pow(FREQ * sig / 1000, 2);
+      p.mStar = (sig > 0 && p.sd > 0)
+        ? Math.ceil(Math.pow(p.sd / (0.25 * p.ghostLaw), 2))
+        : null;
+      predCache[key] = p;
+    }
+    return predCache[key];
+  }
+
+  // ---- Ledger state ----
+  // One seeded zeta stream per stop; the stream is the same for every stop
+  // (scaled by sigma), so stops compare paired: same coin tosses, dose only.
+  // A sigma step restarts the ledger (pre-roll 400 frames) from the same
+  // seed; the seed is printed in the ledger header (F-SHJ1).
+  var M = 0, sumA = 0, sumA2 = 0, sumAbs = 0;
+  var flips = 0, flipPairs = 0, prevSign = 0, clampedCount = 0;
+  var hist = []; // last NTRACE frame records {tau, a, sign, survived}
+  var teeth = []; // one slot per frame of the trace window, by frame n mod 24
+  var ti;
+  for (ti = 0; ti < NTRACE; ti++) teeth.push(null);
+  var cur = null; // current frame record
+  var zetaFn = null;
+
+  function advanceFrame(n) {
+    var z = zetaFn();
+    var pred = predictions(sigma);
+    var fr = sampleFrame(z, sigma, n, pred.sd);
+    if (fr.clamped) clampedCount++;
+    sumA += fr.a;
+    sumA2 += fr.a * fr.a;
+    sumAbs += Math.abs(fr.a);
+    if (fr.survived && prevSign !== 0) {
+      flipPairs++;
+      if (fr.sign !== prevSign) flips++;
+    }
+    if (fr.survived) prevSign = fr.sign;
+    hist.push(fr);
+    if (hist.length > NTRACE) hist.shift();
+    teeth[n % NTRACE] = fr; // fixed circular register, one slot per frame
+    cur = fr;
+    M++;
+  }
+
+  function preRoll() {
+    M = 0; sumA = 0; sumA2 = 0; sumAbs = 0;
+    flips = 0; flipPairs = 0; prevSign = 0; clampedCount = 0;
+    hist = []; cur = null;
+    for (ti = 0; ti < NTRACE; ti++) teeth[ti] = null;
+    zetaFn = makeZeta(mulberry32(seed));
+    var n;
+    for (n = 0; n < PRE_ROLL; n++) advanceFrame(n);
+    rolledSigma = sigma;
+  }
+
+  function stats() {
+    var pred = predictions(sigma);
+    var mean = M > 0 ? sumA / M : 0;
+    var vari = M > 0 ? sumA2 / M - mean * mean : 0;
+    var teethCount = 0, tq;
+    for (tq = 0; tq < NTRACE; tq++) {
+      var tv = teeth[tq];
+      if (tv && tv.survived && Math.abs(tv.a) > 0.05) teethCount++;
+    }
+    return {
+      sigma: sigma, seed: seed, M: M,
+      mean: mean, sd: Math.sqrt(Math.max(vari, 0)),
+      meanAbs: M > 0 ? sumAbs / M : 0,
+      flipRate: flipPairs > 0 ? flips / flipPairs : null,
+      flipPairs: flipPairs, clamped: clampedCount,
+      a: cur ? cur.a : 0, tau: cur ? cur.tauMs : 0,
+      survived: cur ? cur.survived : false,
+      sign: cur ? cur.sign : 0,
+      teeth: teethCount, teethTotal: NTRACE,
+      predPGt005: pred.pGt005,
+      predSd: pred.sd, predMeanAbs: pred.meanAbs,
+      ghostLaw: pred.ghostLaw, mStar: pred.mStar, predGhost: pred.ghost
+    };
+  }
+
+  function fmtSigned(x, digits) {
+    return (x >= 0 ? '+' : '-') + Math.abs(x).toFixed(digits);
+  }
+
+  // Whole stops print bare ("5 ms"); a dragged dose prints one decimal.
+  function sigText(v) {
+    return (Math.abs(v - Math.round(v)) < 1e-9) ? String(Math.round(v)) : v.toFixed(1);
+  }
+
+  preRoll();
+
+  // ---- Drawing ----
+  function draw(t) {
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = PAPER;
+    ctx.fillRect(0, 0, W, H);
+
+    var S = Math.min(W, H);
+    var ox = (W - S) / 2, oy = (H - S) / 2;
+    var lw = Math.max(1, S / 720 * 1.5); // line weight fixed across siblings
+    var st = stats();
+
+    // Field panel: concentric rings k = 1..26, band 10-26 at full ink,
+    // rings 1-9 lighter. Ring 25 is the protagonist.
+    var cx = ox + 0.5 * S, cy = oy + 0.335 * S;
+    var r26 = 0.265 * S, dr = r26 / 26;
+    var r10 = 10 * dr, r25 = 25 * dr;
+    var hw = dr / 2; // half width of the ring-25 annulus band
+    var ALPHA_REF = 0.25; // frozen reference annulus ink (brief alpha)
+
+    // Wedge W = 6 degrees over the band, centered on 12 o'clock: the
+    // shutter's sampling window. Faint fill plus outline.
+    var wedgeHalf = 3 * Math.PI / 180;
+    ctx.beginPath();
+    ctx.moveTo(cx + r10 * Math.sin(-wedgeHalf), cy - r10 * Math.cos(wedgeHalf));
+    ctx.arc(cx, cy, r26, -Math.PI / 2 - wedgeHalf, -Math.PI / 2 + wedgeHalf, false);
+    ctx.arc(cx, cy, r10, -Math.PI / 2 + wedgeHalf, -Math.PI / 2 - wedgeHalf, true);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(41,36,32,0.06)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(41,36,32,0.5)';
+    ctx.lineWidth = lw * 0.7;
+    ctx.stroke();
+
+    // Rings.
+    var k;
+    ctx.lineWidth = lw;
+    for (k = 1; k <= 26; k++) {
+      if (k === 25) continue;
+      ctx.beginPath();
+      ctx.arc(cx, cy, k * dr, 0, 2 * Math.PI);
+      ctx.strokeStyle = (k < 10) ? 'rgba(41,36,32,0.55)' : INK;
+      ctx.stroke();
+    }
+
+    // Ring 25: the frozen reference, a solid annulus at alpha 0.25, always
+    // drawn. At sigma 0 this is the whole ring: a solid annulus.
+    ctx.beginPath();
+    ctx.arc(cx, cy, r25 + hw, 0, 2 * Math.PI);
+    ctx.arc(cx, cy, r25 - hw, 0, 2 * Math.PI, true);
+    ctx.fillStyle = 'rgba(41,36,32,' + ALPHA_REF + ')';
+    ctx.fill();
+
+    // Ring 25, resurrected as comb teeth: the annulus is a fixed circular
+    // register of 24 slots, one per frame of the trace window, each slot
+    // holding the latest frame assigned to it. A slot whose frame's |a|
+    // clears 0.05, the brief's priced P(|a| > 0.05) threshold, is punched
+    // open in the reference annulus and inked with that frame's own
+    // grey, alpha |a|, never amplified: the erased ring is replaced slot
+    // by slot as the dose rises. Raw mode fills the tooth whatever the
+    // sign; sign-paint mode fills it when a is positive and outlines it
+    // (two arcs at the band edges) when a is negative, so the coin stays
+    // legible. The tooth count is the dose made visible in the field:
+    // 0 teeth at sigma 0, about a third of the ring at 1 ms, most of it
+    // at 5 ms. The punch matters: a tooth at the 1 ms grey is too faint
+    // laid over the 0.25 reference, but as a notch cut into it the slot
+    // reads at a glance.
+    var TOOTH_GAP = 2 * Math.PI / 180; // 2 degrees between teeth
+    var slotAngle = 2 * Math.PI / NTRACE;
+    for (i = 0; i < NTRACE; i++) {
+      var tooth = teeth[i];
+      if (!tooth || !tooth.survived || Math.abs(tooth.a) <= 0.05) continue;
+      var s0 = -Math.PI / 2 + i * slotAngle;
+      var s1 = -Math.PI / 2 + (i + 1) * slotAngle;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r25 + hw, s0, s1);
+      ctx.arc(cx, cy, r25 - hw, s1, s0, true);
+      ctx.closePath();
+      ctx.fillStyle = PAPER;
+      ctx.fill();
+      var t0 = s0 + TOOTH_GAP / 2;
+      var t1 = s1 - TOOTH_GAP / 2;
+      var tAlpha = Math.min(1, Math.abs(tooth.a));
+      if (mode === 'paint' && tooth.a < 0) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r25 + hw, t0, t1);
+        ctx.strokeStyle = 'rgba(41,36,32,' + tAlpha + ')';
+        ctx.lineWidth = lw;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(cx, cy, r25 - hw, t0, t1);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r25 + hw, t0, t1);
+        ctx.arc(cx, cy, r25 - hw, t1, t0, true);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(41,36,32,' + tAlpha + ')';
+        ctx.fill();
+      }
+    }
+
+    // ---- Ledger strip (the mat): census printed here, never over the art.
+    var fsHead = Math.max(9, S * 0.015);
+    var fsLab = Math.max(8, S * 0.0125);
+    var fsVal = Math.max(9, S * 0.014);
+    ctx.fillStyle = INK;
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+
+    var lx = ox + 0.02 * S, lwdt = 0.96 * S;
+    var hy = oy + 0.640 * S;
+    ctx.font = fsHead + 'px Helvetica, Arial, sans-serif';
+    ctx.fillText('seed ' + seed + ' · sigma_zeta ' + sigText(sigma) + ' ms · ' +
+      (mode === 'paint' ? 'sign-paint' : 'raw') + ' · teeth ' + st.teeth + '/' + NTRACE, lx, hy);
+
+    var bw = 0.23 * S, gap = (0.96 - 4 * 0.23) / 3 * S;
+    var ct = oy + 0.680 * S, cb = oy + 0.835 * S;
+    var vy = oy + 0.860 * S;
+    var bx, i;
+
+    function boxLabel(x, text) {
+      ctx.font = fsLab + 'px Helvetica, Arial, sans-serif';
+      ctx.fillStyle = INK;
+      ctx.fillText(text, x, oy + 0.668 * S);
+    }
+    function boxFrame(x) {
+      ctx.strokeStyle = 'rgba(41,36,32,0.25)';
+      ctx.lineWidth = Math.max(0.75, S / 720);
+      ctx.strokeRect(x, ct, bw, cb - ct);
+    }
+    function valueText(x, text) {
+      ctx.font = fsVal + 'px Helvetica, Arial, sans-serif';
+      ctx.fillStyle = INK;
+      ctx.fillText(text, x, vy);
+    }
+
+    // Box 1: tau_n comb, last 24 frames, scale 0 to 33.33 ms.
+    bx = lx;
+    boxLabel(bx, 'tau_n (ms)');
+    boxFrame(bx);
+    var tau0y = cb - (TAU0_MS / 33.33) * (cb - ct);
+    ctx.strokeStyle = 'rgba(41,36,32,0.35)';
+    ctx.lineWidth = Math.max(0.75, S / 720);
+    ctx.beginPath(); ctx.moveTo(bx, tau0y); ctx.lineTo(bx + bw, tau0y); ctx.stroke();
+    var slot = bw / NTRACE;
+    ctx.fillStyle = 'rgba(41,36,32,0.85)';
+    for (i = 0; i < hist.length; i++) {
+      var th = cb - (hist[i].tauMs / 33.33) * (cb - ct);
+      ctx.fillRect(bx + i * slot + slot * 0.2, th, slot * 0.6, cb - th);
+    }
+    valueText(bx, 'tau ' + st.tau.toFixed(1) + ' ms');
+
+    // Box 2: ring-25 signed amplitude comb, last 24 frames, scale -0.3 to +1.
+    bx = lx + (bw + gap);
+    boxLabel(bx, 'ring 25 amplitude');
+    boxFrame(bx);
+    var zeroY = cb - (0.3 / 1.3) * (cb - ct);
+    ctx.strokeStyle = 'rgba(41,36,32,0.35)';
+    ctx.beginPath(); ctx.moveTo(bx, zeroY); ctx.lineTo(bx + bw, zeroY); ctx.stroke();
+    for (i = 0; i < hist.length; i++) {
+      var ay = cb - ((hist[i].a + 0.3) / 1.3) * (cb - ct);
+      ctx.fillStyle = hist[i].survived ? 'rgba(41,36,32,0.85)' : 'rgba(41,36,32,0.3)';
+      if (ay < zeroY) ctx.fillRect(bx + i * slot + slot * 0.2, ay, slot * 0.6, zeroY - ay);
+      else if (ay > zeroY) ctx.fillRect(bx + i * slot + slot * 0.2, zeroY, slot * 0.6, ay - zeroY);
+    }
+    var aVal;
+    if (sigma === 0) aVal = 'a 0.000 erased';
+    else if (!st.survived) aVal = 'a ' + fmtSigned(st.a, 3) + ' (gate)';
+    else if (mode === 'paint') aVal = 'a ' + fmtSigned(st.a, 3) + (st.a < 0 ? ' outline' : ' filled');
+    else aVal = 'a ' + fmtSigned(st.a, 3);
+    valueText(bx, aVal);
+
+    // Box 3: running sd vs exact-integral prediction, scale 0 to 0.32.
+    // A thin bar on a faint track, the prediction a vertical tick.
+    bx = lx + 2 * (bw + gap);
+    boxLabel(bx, 'running sd');
+    boxFrame(bx);
+    var sdMax = 0.32;
+    var sdY = ct + (cb - ct) * 0.5, sdH = Math.max(2.5, S * 0.012);
+    ctx.strokeStyle = 'rgba(41,36,32,0.25)';
+    ctx.lineWidth = Math.max(0.75, S / 720);
+    ctx.beginPath(); ctx.moveTo(bx, sdY); ctx.lineTo(bx + bw, sdY); ctx.stroke();
+    ctx.fillStyle = 'rgba(41,36,32,0.85)';
+    ctx.fillRect(bx, sdY - sdH / 2, bw * (st.sd / sdMax), sdH);
+    var predX = bx + bw * (st.predSd / sdMax);
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = Math.max(1, S / 720 * 1.5);
+    ctx.beginPath(); ctx.moveTo(predX, ct); ctx.lineTo(predX, cb); ctx.stroke();
+    valueText(bx, 'sd ' + st.sd.toFixed(3) + ' / ' + st.predSd.toFixed(3));
+
+    // Box 4: ghost strip, long-average mean vs bias law, scale -0.02 to +0.10.
+    // A thin bar on a faint track from the zero line, the law a vertical tick.
+    bx = lx + 3 * (bw + gap);
+    boxLabel(bx, 'ghost (long avg)');
+    boxFrame(bx);
+    var gLo = -0.02, gHi = 0.10;
+    var gZeroX = bx + bw * ((0 - gLo) / (gHi - gLo));
+    var gY = ct + (cb - ct) * 0.5, gH = Math.max(2.5, S * 0.012);
+    ctx.strokeStyle = 'rgba(41,36,32,0.25)';
+    ctx.lineWidth = Math.max(0.75, S / 720);
+    ctx.beginPath(); ctx.moveTo(bx, gY); ctx.lineTo(bx + bw, gY); ctx.stroke();
+    ctx.strokeStyle = 'rgba(41,36,32,0.35)';
+    ctx.beginPath(); ctx.moveTo(gZeroX, ct); ctx.lineTo(gZeroX, cb); ctx.stroke();
+    var gMeanX = bx + bw * ((st.mean - gLo) / (gHi - gLo));
+    ctx.fillStyle = 'rgba(41,36,32,0.85)';
+    if (gMeanX >= gZeroX) ctx.fillRect(gZeroX, gY - gH / 2, gMeanX - gZeroX, gH);
+    else ctx.fillRect(gMeanX, gY - gH / 2, gZeroX - gMeanX, gH);
+    var gLawX = bx + bw * ((st.ghostLaw - gLo) / (gHi - gLo));
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = Math.max(1, S / 720 * 1.5);
+    ctx.beginPath(); ctx.moveTo(gLawX, ct); ctx.lineTo(gLawX, cb); ctx.stroke();
+    valueText(bx, fmtSigned(st.mean, 3) + ' / ' + fmtSigned(st.ghostLaw, 3));
+
+    // Footer: frame count, frames needed for the ghost, clamp, flip, |a| mean.
+    ctx.font = fsVal + 'px Helvetica, Arial, sans-serif';
+    ctx.fillStyle = INK;
+    var flipTxt = (st.flipRate === null) ? 'flip -' : 'flip ' + st.flipRate.toFixed(2) + ' / 0.50';
+    var mStarTxt = (st.mStar === null) ? 'M* -' : 'M* ' + st.mStar;
+    ctx.fillText('M ' + M + ' · ' + mStarTxt + ' · tau clamp 0.2 ms, ' + st.clamped +
+      ' · ' + flipTxt + ' · |a| ' + st.meanAbs.toFixed(3), lx, oy + 0.895 * S);
+
+    if (wantStats) {
+      console.log(JSON.stringify(st));
+    }
+    updateCaption();
+  }
+
+  function updateCaption() {
+    var dose = document.getElementById('dose');
+    if (!dose) return;
+    if (dragging) {
+      dose.textContent = 'Sweeping to sigma_zeta ' + sigText(sigmaTarget) +
+        ' ms. Release to roll the ledger at the new dose.';
+    } else {
+      dose.textContent = 'Drag across the field to sweep the shutter jitter (0 to 5 ms). ' +
+        'Tap the field to step the stops (0, 0.5, 1, 2, 5 ms). Now at ' +
+        sigText(sigma) + ' ms, seed ' + seed + ', ' + (mode === 'paint' ? 'sign-paint' : 'raw') +
+        '. Tap the ledger to switch raw and sign-paint.';
+    }
+  }
+
+  function nowMs() {
+    return (typeof performance !== 'undefined' && performance.now)
+      ? performance.now() : 0;
+  }
+
+  // A drag's target sigma, from pointer x across the square, with detents
+  // at the priced stops so they stay reachable by hand.
+  function sigmaFromX(x) {
+    var S = Math.min(W, H);
+    var ox = (W - S) / 2;
+    var v = 5 * (x - ox) / S;
+    if (v < 0) v = 0;
+    if (v > 5) v = 5;
+    var i;
+    for (i = 0; i < STOPS.length; i++) {
+      if (Math.abs(v - STOPS[i]) <= 0.2) return STOPS[i];
+    }
+    return v;
+  }
+
+  // Roll the ledger at the drag target. No-op when already rolled there.
+  function rollIfDue() {
+    if (sigmaTarget === rolledSigma) return;
+    sigma = sigmaTarget;
+    preRoll();
+    lastRollAt = nowMs();
+    draw(0);
+  }
+
+  // Tap the field to step sigma_zeta through the stops (the ledger restarts
+  // from the same seed, printed in the header). Drag across the field to
+  // sweep sigma continuously; the ledger re-rolls throttled while sweeping
+  // and once more on release. Tap the ledger to toggle sign-paint and raw.
+  // No reseed, never click-to-reload.
+  var downX = 0, downY = 0, down = false;
+  function isLedgerTap(y) {
+    var S = Math.min(W, H);
+    var oy = (H - S) / 2;
+    return y >= oy + 0.62 * S;
+  }
+  canvas.addEventListener('pointerdown', function (ev) {
+    down = true;
+    downX = (typeof ev.clientX === 'number') ? ev.clientX : 0;
+    downY = (typeof ev.clientY === 'number') ? ev.clientY : 0;
+    dragging = false;
+  });
+  canvas.addEventListener('pointermove', function (ev) {
+    if (!down) return;
+    var x = (typeof ev.clientX === 'number') ? ev.clientX : 0;
+    var dx = x - downX, dy = ((typeof ev.clientY === 'number') ? ev.clientY : 0) - downY;
+    if (!dragging && dx * dx + dy * dy <= 64) return; // still a tap so far
+    if (isLedgerTap(downY)) return; // a drag starting in the ledger is not a sweep
+    dragging = true;
+    sigmaTarget = sigmaFromX(x);
+    updateCaption();
+    // Throttled re-roll while sweeping: the field and ledger always show
+    // one rolled sigma together, and the caption previews the target.
+    if (Math.abs(sigmaTarget - sigma) >= 0.05 && nowMs() - lastRollAt >= 150) {
+      rollIfDue();
+    }
+  });
+  canvas.addEventListener('pointerup', function (ev) {
+    if (!down) return;
+    down = false;
+    var x = (typeof ev.clientX === 'number') ? ev.clientX : 0;
+    var y = (typeof ev.clientY === 'number') ? ev.clientY : 0;
+    var dx = x - downX, dy = y - downY;
+    if (dragging) {
+      dragging = false;
+      sigmaTarget = sigmaFromX(x);
+      rollIfDue();
+      updateCaption();
+      draw(0);
+      return;
+    }
+    if (dx * dx + dy * dy > 64) return; // moved: not a tap
+    if (isLedgerTap(y)) {
+      mode = (mode === 'paint') ? 'raw' : 'paint';
+      updateCaption();
+      draw(0);
+    } else {
+      var idx = STOPS.indexOf(sigma);
+      sigma = STOPS[(idx + 1) % STOPS.length];
+      sigmaTarget = sigma;
+      preRoll();
+      updateCaption();
+      draw(0);
+    }
+  });
+  canvas.addEventListener('pointercancel', function () {
+    if (!down) return;
+    down = false;
+    if (dragging) {
+      dragging = false;
+      rollIfDue();
+      updateCaption();
+      draw(0);
+    }
+  });
+
+  // The live piece advances one shutter frame per animation frame (60 fps
+  // displays run it at fs = 60). Headless renders have no rAF, so they
+  // show the pre-rolled frame exactly.
+  var frameNo = PRE_ROLL;
+  function tick() {
+    advanceFrame(frameNo);
+    frameNo++;
+    draw(0);
+    if (hasRealRaf && !still) requestAnimationFrame(tick);
+  }
+
+  updateCaption();
+  raf(resize); // first frame deferred to rAF after layout; see note above
+  if (hasRealRaf && !still) requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
