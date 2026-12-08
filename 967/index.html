@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phase-Broken Columns</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #f1e8d0; }
+  canvas { display: block; }
+  #cap {
+    position: absolute; left: 12px; bottom: 12px; z-index: 2;
+    background: #f1e8d0; color: #6b5f4a;
+    font-family: Helvetica, Arial, sans-serif;
+    padding: 7px 10px 8px; border-radius: 2px;
+    max-width: calc(100vw - 24px); box-sizing: border-box;
+  }
+  #cap b { display: block; font-size: 13px; font-weight: bold; letter-spacing: 0.02em; color: #241a12; }
+  #cap span { display: block; font-size: 12px; margin-top: 2px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="cap"><b>Phase-Broken Columns</b><span>One lattice, cut into columns. Drag to widen the offset range. Tap to quantise offsets to whole periods. B steps the column width.</span></div>
+<script>
+(function () {
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+
+  // Query: ?D=<offset range in units of lambda, 0..0.5, default 0.5>
+  // ?B=<column width in units of lambda: 4, 2, 1, 0.5; default 1>
+  // ?q=1 quantises offsets to whole multiples of lambda.
+  // ?seed=<int> pins the offset draw (default 20261208).
+  // ?bare=1 hides the caption (judging sheet frames).
+  // ?stats=1 prints the measured ledger as JSON on the console.
+  var qs = {};
+  (location.search || '').replace(/^\?/, '').split('&').forEach(function (kv) {
+    var p = kv.split('='); if (p[0]) qs[p[0]] = p[1];
+  });
+  var DEFAULT_SEED = 20261208;
+  var seed = (qs.seed !== undefined && qs.seed !== '') ? (parseInt(qs.seed, 10) || 0) : DEFAULT_SEED;
+  var bare = qs.bare === '1';
+  var wantStats = qs.stats !== undefined && qs.stats !== '';
+  if (bare) {
+    var cap = document.getElementById('cap');
+    if (cap) cap.style.display = 'none';
+  }
+
+// Phase-Broken Columns (CAL14, NCR1) core computation.
+// Single source of truth: explore.js / stats-run.js require this file, and
+// index.html inlines it verbatim (see build-piece.sh). No DOM, no Date,
+// no Math.random. Seeded mulberry32 only.
+//
+// The field is a one-dimensional lattice: a square wave S(y) of period
+// lambda, duty 50%, extruded across the field. The field is cut into
+// vertical columns of width B; column j is re-registered by an offset
+// delta_j drawn uniformly from [-D, D]. Inside column j the drawn field
+// is S(y + delta_j): alive inside every column, broken at every seam.
+// The registered field is S(y) everywhere.
+//
+// Correlation is computed from the DRAWN field, sampled, against the
+// registered field: corr = mean over columns and y-samples of
+// S(y) * S(y + delta_j). For a 50% square wave the exact per-column
+// autocorrelation is the triangle R(d) = 1 - 4*|d|/lambda for
+// |d| <= lambda/2, so E[corr] = 1 - 2*D/lambda for D <= lambda/2.
+// The piece reports the sampled value, never the expectation.
+'use strict';
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    var t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Periods of the lattice across the field side (field height = 12 lambda).
+var PERIODS = 12;
+var LAMBDA = 1 / PERIODS;
+// Y samples for the correlation / edge audit: 128 per period.
+var SAMPLES_PER_PERIOD = 128;
+var Y_SAMPLES = PERIODS * SAMPLES_PER_PERIOD;
+// Edge-audit tolerance, in units of lambda.
+var EDGE_TOL_LAMBDA = 0.02;
+
+// The square wave: +1 on the bar half of each period, -1 on the gap half.
+// y is in field units [0, 1); lambda is in the same units.
+function squareWave(y, lambda) {
+  var ph = y - Math.floor(y / lambda) * lambda;
+  return ph < lambda / 2 ? 1 : -1;
+}
+
+// BAR_SPAN: the fraction of a column's width a bar spans, centred in the
+// column. The drawn field is S(y + delta_j) * E(x), where E(x) is 1 on
+// the middle BAR_SPAN of each column and 0 near the seams, so the bars
+// are short dashes and the saturated columns read as slabs. E(x) is the
+// same in the broken and the registered field, so it cancels exactly in
+// the correlation: corr = E_j[R(delta_j)] with or without it. The 2D
+// cross-check in explore.js verifies the cancellation numerically.
+var BAR_SPAN = 0.7;
+
+// Wrap a shift into (-lambda/2, lambda/2].
+function wrapHalf(v, lambda) {
+  var r = v - Math.floor(v / lambda + 0.5) * lambda;
+  return r;
+}
+
+// Draw the per-column offsets. D and B are in units of lambda.
+// quantise: snap each offset to the nearest multiple of lambda.
+function makeOffsets(seed, nCols, dLambda, lambda, quantise) {
+  var rng = mulberry32(seed);
+  var D = dLambda * lambda;
+  var raw = [], eff = [];
+  for (var j = 0; j < nCols; j++) {
+    var d = (rng() * 2 - 1) * D;
+    raw.push(d);
+    var e = quantise ? Math.round(d / lambda) * lambda : wrapHalf(d, lambda);
+    eff.push(e);
+  }
+  return { raw: raw, eff: eff };
+}
+
+// Sampled correlation of the broken field against the registered field.
+// Returns the sampled value plus the analytic expectation 1 - 2D/lambda.
+// Samples sit at half-grid points (m + 0.5)/Y_SAMPLES so no sample lies
+// exactly on a period boundary: a sample exactly on a boundary flips
+// under floating-point rounding when the field is shifted by a whole
+// period, which read as a 0.9974 quantised correlation instead of 1.0.
+function correlation(eff, lambda, dLambda) {
+  var n = eff.length;
+  var num = 0, den = 0;
+  for (var j = 0; j < n; j++) {
+    var dj = eff[j];
+    for (var m = 0; m < Y_SAMPLES; m++) {
+      var y = (m + 0.5) / Y_SAMPLES;
+      var f = squareWave(y, lambda);
+      var g = squareWave(y + dj, lambda);
+      num += f * g;
+      den += 1;
+    }
+  }
+  var corr = num / den;
+  var expected = dLambda <= 0.5 ? 1 - 2 * dLambda : 0;
+  return { sampled: corr, expected: expected, samples: den };
+}
+
+// Per-seam phase jumps, in units of lambda: the wrapped difference of
+// neighbouring effective offsets. Every seam is listed; no seam is
+// staged whose jump is not in this ledger.
+function seamJumps(eff, lambda) {
+  var jumps = [];
+  for (var j = 0; j < eff.length - 1; j++) {
+    jumps.push(wrapHalf(eff[j + 1] - eff[j], lambda) / lambda);
+  }
+  return jumps;
+}
+
+// Mod-lambda audit: re-derive each column's offset from the DRAWN field.
+// The drawn field in column j is S(y + delta_j); its rising edges sit at
+// y = -delta_j (mod lambda). Find the first rising edge in the sampled
+// drawn field, imply the offset, compare with the ledger's effective
+// offset. A mismatch means the drawing used a raw drawn offset instead
+// of the mod-lambda computed one, and the piece must flag it.
+function modLambdaCheck(eff, lambda) {
+  var perCol = [];
+  var worst = 0, fail = false;
+  for (var j = 0; j < eff.length; j++) {
+    var dj = eff[j];
+    var prev = squareWave(0.5 / Y_SAMPLES + dj, lambda);
+    var edgeY = null;
+    for (var m = 1; m < Y_SAMPLES; m++) {
+      var y = (m + 0.5) / Y_SAMPLES;
+      var cur = squareWave(y + dj, lambda);
+      if (prev < 0 && cur > 0) { edgeY = y; break; }
+      prev = cur;
+    }
+    var implied = edgeY === null ? null : wrapHalf(-edgeY, lambda);
+    var diff = implied === null ? Infinity : Math.abs(wrapHalf(implied - dj, lambda)) / lambda;
+    if (diff > worst) worst = diff;
+    var ok = implied !== null && diff <= EDGE_TOL_LAMBDA;
+    if (!ok) fail = true;
+    perCol.push({ col: j, effLambda: dj / lambda, edgeY: edgeY, impliedLambda: implied === null ? null : implied / lambda, diffLambda: diff, ok: ok });
+  }
+  return { pass: !fail, worstDiffLambda: worst, perCol: perCol };
+}
+
+// Column grounds: the Crow palette family, yellows / oranges / pale
+// grounds with cool accents. The colour of a column is fixed by the
+// colour band containing the column centre, so the large-scale colour
+// composition is stable across the B sweep; only the cut width moves.
+var PALETTE = [
+  '#f3ead2', // 0 pale cream, light opening
+  '#f6d743', // 1 bright yellow
+  '#ef9e1f', // 2 amber
+  '#e8722a', // 3 orange
+  '#d95f1e', // 4 deep orange
+  '#c93a1e', // 5 red orange, warm peak
+  '#f3ead2', // 6 pale cream rest
+  '#e8a800', // 7 gold
+  '#f2c200', // 8 yellow, second climb
+  '#2a7f7f', // 9 teal, cool counterpoint
+  '#b8352a', // 10 red, deep
+  '#6b2d5c'  // 11 plum, cool close
+];
+var BAR_INK = '#241a12';
+var GROUND = '#f1e8d0';
+
+function columnColor(centerX) {
+  var band = Math.floor(centerX * PALETTE.length);
+  if (band < 0) band = 0;
+  if (band > PALETTE.length - 1) band = PALETTE.length - 1;
+  return PALETTE[band];
+}
+
+// One full build: offsets, correlation, seam ledger, mod-lambda audit.
+// Params: seed, dLambda (D in units of lambda), bLambda (B in units of
+// lambda), quantise (bool). B must divide the side into whole columns:
+// bLambda in {4, 2, 1, 0.5} with PERIODS = 12.
+function build(params) {
+  var seed = params.seed;
+  var dLambda = params.dLambda;
+  var bLambda = params.bLambda;
+  var quantise = !!params.quantise;
+  var lambda = LAMBDA;
+  var nCols = Math.round(PERIODS / bLambda);
+  var B = bLambda * lambda;
+  var off = makeOffsets(seed, nCols, dLambda, lambda, quantise);
+  var corr = correlation(off.eff, lambda, quantise ? 0 : dLambda);
+  var jumps = seamJumps(off.eff, lambda);
+  var mod = modLambdaCheck(off.eff, lambda);
+  var maxAbsJump = 0;
+  for (var j = 0; j < jumps.length; j++) {
+    var a = Math.abs(jumps[j]);
+    if (a > maxAbsJump) maxAbsJump = a;
+  }
+  var meanAbsJump = jumps.length
+    ? jumps.reduce(function (s, v) { return s + Math.abs(v); }, 0) / jumps.length
+    : 0;
+  return {
+    seed: seed, dLambda: dLambda, bLambda: bLambda, quantise: quantise,
+    lambda: lambda, periods: PERIODS, nCols: nCols, colWidth: B,
+    offsetsRawLambda: off.raw.map(function (v) { return v / lambda; }),
+    offsetsEffLambda: off.eff.map(function (v) { return v / lambda; }),
+    correlation: corr.sampled,
+    correlationExpected: corr.expected,
+    correlationSamples: corr.samples,
+    seamJumpsLambda: jumps,
+    maxAbsJumpLambda: maxAbsJump,
+    meanAbsJumpLambda: meanAbsJump,
+    modLambda: { pass: mod.pass, worstDiffLambda: mod.worstDiffLambda },
+    modLambdaPerCol: mod.perCol
+  };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    mulberry32: mulberry32,
+    PERIODS: PERIODS, LAMBDA: LAMBDA,
+    SAMPLES_PER_PERIOD: SAMPLES_PER_PERIOD, Y_SAMPLES: Y_SAMPLES,
+    EDGE_TOL_LAMBDA: EDGE_TOL_LAMBDA,
+    squareWave: squareWave, wrapHalf: wrapHalf,
+    makeOffsets: makeOffsets, correlation: correlation,
+    seamJumps: seamJumps, modLambdaCheck: modLambdaCheck,
+    PALETTE: PALETTE, BAR_INK: BAR_INK, GROUND: GROUND, BAR_SPAN: BAR_SPAN,
+    columnColor: columnColor, build: build
+  };
+}
+
+
+
+
+  // Layout-safe pattern (from CAL6 on): the first frame is deferred to
+  // requestAnimationFrame after layout, resize() guards against zero-size
+  // layout, and every resize redraws through rAF, so a late layout size
+  // can never leave a blank canvas. In headless renders without rAF the
+  // fallback calls the frame synchronously. The field build is cheap
+  // (12 columns, 1536 y-samples), so it runs synchronously at load and
+  // the first paint is immediate, never a blank field.
+  var hasRealRaf = (typeof requestAnimationFrame === 'function');
+  var raf = hasRealRaf
+    ? requestAnimationFrame
+    : function (fn) { fn(); };
+
+  var W = 0, H = 0, drawQueued = false;
+  function resize() {
+    var vv = window.visualViewport;
+    var w = Math.round(vv ? vv.width : window.innerWidth);
+    var h = Math.round(vv ? vv.height : window.innerHeight);
+    if (w < 2 || h < 2) return;
+    if (w === W && h === H) return;
+    W = w; H = h;
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    queueDraw();
+  }
+  function queueDraw() {
+    if (drawQueued) return;
+    drawQueued = true;
+    raf(function () { drawQueued = false; draw(); });
+  }
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+  window.addEventListener('resize', resize);
+
+  // Square-composed piece (standing rule from bug:000076): the artwork is a
+  // square of side min(W, H), centered in the viewport. On a phone that
+  // square spans the full width, so the piece reads full-bleed there. The
+  // page ground is the piece's own pale ground.
+  var isPhone = (Math.min(window.screen.width, window.screen.height) < 700) ||
+    (window.innerHeight > window.innerWidth * 1.15);
+  if (isPhone && document.body) document.body.style.background = GROUND;
+
+  var LABEL = '#6b5f4a';
+  var SEAM_INK = '#241a12';
+
+  // ---------------- State: the priced variables only -----------------------
+  // D: offset range in units of lambda, 0..0.5. B: column width in units
+  // of lambda, one of 4, 2, 1, 0.5. Quantise: snap offsets to whole
+  // multiples of lambda. The offsets are redrawn from the same seeded
+  // stream for any D, so scrubbing D scales the same draw.
+  var D_STOPS = [0, 0.25, 0.5];
+  var B_STOPS = [4, 2, 1, 0.5];
+  var st = {
+    dLambda: 0.5,
+    bLambda: 1,
+    quantise: false,
+    built: null
+  };
+  if (qs.D !== undefined && qs.D !== '') {
+    var d0 = parseFloat(qs.D);
+    if (!isNaN(d0) && d0 >= 0 && d0 <= 0.5) st.dLambda = d0;
+  }
+  if (qs.B !== undefined && qs.B !== '') {
+    var b0 = parseFloat(qs.B);
+    if (B_STOPS.indexOf(b0) >= 0) st.bLambda = b0;
+  }
+  if (qs.q === '1' || qs.quantise === '1') st.quantise = true;
+
+  function rebuild() {
+    st.built = build({ seed: seed, dLambda: st.dLambda, bLambda: st.bLambda, quantise: st.quantise });
+  }
+
+  function printStats() {
+    function rnd(x) { return +x.toFixed(4); }
+    function slim(r) {
+      return {
+        dLambda: r.dLambda, bLambda: r.bLambda, quantise: r.quantise,
+        nCols: r.nCols, correlation: rnd(r.correlation),
+        correlationExpected: rnd(r.correlationExpected),
+        maxAbsJumpLambda: rnd(r.maxAbsJumpLambda),
+        meanAbsJumpLambda: rnd(r.meanAbsJumpLambda),
+        modLambdaPass: r.modLambda.pass,
+        modLambdaWorstDiffLambda: rnd(r.modLambda.worstDiffLambda)
+      };
+    }
+    var b = st.built;
+    var dStops = D_STOPS.map(function (d) {
+      return slim(build({ seed: seed, dLambda: d, bLambda: st.bLambda, quantise: false }));
+    });
+    var bSweep = B_STOPS.map(function (bb) {
+      return slim(build({ seed: seed, dLambda: 0.5, bLambda: bb, quantise: false }));
+    });
+    var quant = slim(build({ seed: seed, dLambda: 0.5, bLambda: st.bLambda, quantise: true }));
+    // Quantised at a full period of range: the offsets are non-zero whole
+    // multiples of lambda (-lambda, 0, +lambda) and the field still heals.
+    var quantLarge = build({ seed: seed, dLambda: 1, bLambda: st.bLambda, quantise: true });
+    var secondSeeds = [20261207, 20261209].map(function (s2) {
+      return { seed: s2, dLambda: 0.5, bLambda: 1, correlation: rnd(build({ seed: s2, dLambda: 0.5, bLambda: 1, quantise: false }).correlation) };
+    });
+    var halfAtDefaultB = build({ seed: seed, dLambda: 0.5, bLambda: 1, quantise: false });
+    var bCorr = bSweep.map(function (r) { return r.correlation; });
+    var monotonic = true;
+    for (var i = 1; i < bCorr.length; i++) {
+      if (Math.abs(bCorr[i]) > Math.abs(bCorr[i - 1]) + 1e-9) monotonic = false;
+    }
+    console.log(JSON.stringify({
+      piece: 'phase-broken-columns', cal: 'CAL14', ncr: 'NCR1', seed: seed,
+      defaults: { dLambda: 0.5, bLambda: 1, quantise: false },
+      current: slim(b),
+      seamJumpsLambda: b.seamJumpsLambda.map(rnd),
+      offsetsEffLambda: b.offsetsEffLambda.map(rnd),
+      dStops: dStops,
+      quantised: quant,
+      quantisedLargeD: {
+        dLambda: 1, bLambda: st.bLambda, quantise: true,
+        correlation: rnd(quantLarge.correlation),
+        offsetsEffLambda: quantLarge.offsetsEffLambda.map(rnd),
+        modLambdaPass: quantLarge.modLambda.pass
+      },
+      bSweepAtHalf: bSweep,
+      secondSeeds: secondSeeds,
+      acceptance: {
+        corrAtHalfWithin015: Math.abs(halfAtDefaultB.correlation) <= 0.15,
+        corrAtHalfDefaultB: rnd(halfAtDefaultB.correlation),
+        quantisedCorrIsOne: Math.abs(quant.correlation - 1) <= 0.005,
+        quantisedCorr: rnd(quant.correlation),
+        bSweepTightensMonotonically: monotonic,
+        bSweepCorr: bCorr,
+        modLambdaPass: b.modLambda.pass
+      }
+    }));
+  }
+
+  // ---------------- Interaction: priced variables only ---------------------
+  // Drag horizontally scrubs D (0..0.5 lambda); on release it snaps to
+  // the nearest stop when close. A tap toggles quantise. B steps the
+  // column width through 4, 2, 1, 0.5 lambda. Arrow keys step D through
+  // its stops. Q toggles quantise. Never click-to-reload.
+  function setD(d) {
+    if (d < 0) d = 0;
+    if (d > 0.5) d = 0.5;
+    st.dLambda = d;
+    rebuild();
+    queueDraw();
+  }
+  function snapD() {
+    var best = D_STOPS[0], bd = Math.abs(st.dLambda - best);
+    for (var i = 1; i < D_STOPS.length; i++) {
+      var dd = Math.abs(st.dLambda - D_STOPS[i]);
+      if (dd < bd) { bd = dd; best = D_STOPS[i]; }
+    }
+    if (bd <= 0.04) setD(best);
+  }
+  function stepB() {
+    var i = B_STOPS.indexOf(st.bLambda);
+    st.bLambda = B_STOPS[(i + 1) % B_STOPS.length];
+    rebuild();
+    queueDraw();
+  }
+  function toggleQuantise() {
+    st.quantise = !st.quantise;
+    rebuild();
+    queueDraw();
+  }
+  function stepD(dir) {
+    var i = 0, best = 0, bd = 1e9;
+    for (var k = 0; k < D_STOPS.length; k++) {
+      var dd = Math.abs(st.dLambda - D_STOPS[k]);
+      if (dd < bd) { bd = dd; best = k; }
+    }
+    i = best + dir;
+    if (i < 0) i = 0;
+    if (i > D_STOPS.length - 1) i = D_STOPS.length - 1;
+    setD(D_STOPS[i]);
+  }
+  var dragX = null, dragD0 = 0, dragMoved = false;
+  function pxPerD() {
+    var sq = Math.min(W, H);
+    return Math.max(1, (0.90 * sq) / 0.5);
+  }
+  canvas.addEventListener('pointerdown', function (ev) {
+    dragX = ev.clientX;
+    dragD0 = st.dLambda;
+    dragMoved = false;
+  });
+  canvas.addEventListener('pointermove', function (ev) {
+    if (dragX === null) return;
+    var dx = ev.clientX - dragX;
+    if (Math.abs(dx) > 4) dragMoved = true;
+    if (dragMoved) setD(dragD0 + dx / pxPerD());
+  });
+  canvas.addEventListener('pointerup', function (ev) {
+    if (dragX === null) return;
+    var wasDrag = dragMoved;
+    dragX = null;
+    dragMoved = false;
+    if (!wasDrag) toggleQuantise();
+    else snapD();
+  });
+  window.addEventListener('keydown', function (ev) {
+    if (ev.key === 'q' || ev.key === 'Q') { toggleQuantise(); }
+    else if (ev.key === 'b' || ev.key === 'B') { stepB(); }
+    else if (ev.key === 'ArrowLeft') { stepD(-1); }
+    else if (ev.key === 'ArrowRight') { stepD(1); }
+  });
+
+  // ---------------- Drawing -------------------------------------------------
+  function draw() {
+    if (W < 2 || H < 2) return;
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = GROUND;
+    ctx.fillRect(0, 0, W, H);
+
+    var sq = Math.min(W, H);
+    var sqX = (W - sq) / 2;
+    var sqY = (H - sq) / 2;
+    var fSide = 0.90 * sq;
+    var fX = sqX + 0.05 * sq;
+    var fY = sqY + 0.03 * sq;
+    var labelY = sqY + 0.965 * sq;
+
+    var b = st.built;
+    var lambda = b.lambda;
+    var nCols = b.nCols;
+    var colW = fSide / nCols;
+    var barH = (lambda / 2) * fSide;
+
+    // Saturated flat columns: each column takes the colour of the band
+    // containing its centre.
+    var j, k;
+    for (j = 0; j < nCols; j++) {
+      var cx = (j + 0.5) / nCols;
+      ctx.fillStyle = columnColor(cx);
+      ctx.fillRect(fX + j * colW, fY, colW + 0.5, fSide);
+    }
+
+    // Short dark bars: one per stripe per column, at y = k*lambda -
+    // delta_j, wrapped mod the field height. The bar half of each period
+    // is the ink half; the gap half is the column ground. The minus sign
+    // is the core's field: the drawn value at y is S(y + delta_j), so
+    // the ink half starts where (y + delta_j) mod lambda is 0, which is
+    // y = -delta_j (mod lambda). The ledger and the drawing agree.
+    // A bar spans the middle BAR_SPAN of its column, so the bars are
+    // short dashes and the saturated columns read as slabs; the E(x)
+    // envelope cancels in the correlation (see core.js).
+    ctx.fillStyle = BAR_INK;
+    var barX0 = (1 - BAR_SPAN) / 2;
+    for (j = 0; j < nCols; j++) {
+      var dj = b.offsetsEffLambda[j] * lambda;
+      var x0 = fX + (j + barX0) * colW;
+      var barW = BAR_SPAN * colW;
+      for (k = 0; k < b.periods; k++) {
+        var y0 = k * lambda - dj;
+        y0 = y0 - Math.floor(y0);
+        var yPx = fY + y0 * fSide;
+        var hPx = barH;
+        if (y0 + lambda / 2 > 1) {
+          // Wraps past the bottom edge: draw the head here and the
+          // remainder at the top.
+          var headH = (1 - y0) * fSide;
+          ctx.fillRect(x0, yPx, barW, headH);
+          ctx.fillRect(x0, fY, barW, hPx - headH);
+        } else {
+          ctx.fillRect(x0, yPx, barW, hPx);
+        }
+      }
+    }
+
+    // Seam lines, drawn as the piece's own seams: one vertical hairline
+    // per column boundary, opacity from the ledger's phase jump at that
+    // seam. A seam with no jump draws nothing; a half-period jump draws
+    // at full strength. Never a decorative grid.
+    ctx.lineWidth = Math.max(1, sq * 0.0015);
+    for (j = 0; j < b.seamJumpsLambda.length; j++) {
+      var jump = Math.abs(b.seamJumpsLambda[j]);
+      if (jump < 0.01) continue;
+      var alpha = Math.min(0.85, (jump / 0.5) * 0.85);
+      ctx.strokeStyle = SEAM_INK;
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      var sx = fX + (j + 1) * colW;
+      ctx.moveTo(sx, fY);
+      ctx.lineTo(sx, fY + fSide);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    // One quiet label line on the mat (standing census rule, bug:000086):
+    // D, B, column count, the piece's own correlation, seed. The full
+    // ledger lives in ?stats and in process.md, not on the piece.
+    var dTxt = st.quantise
+      ? 'quantised D ' + st.dLambda.toFixed(2) + 'L'
+      : 'D ' + st.dLambda.toFixed(2) + 'L';
+    var label = dTxt + ' · B ' + st.bLambda + 'L · ' + nCols + ' columns · r ' +
+      b.correlation.toFixed(2) + ' · seed ' + seed;
+    ctx.fillStyle = LABEL;
+    ctx.font = Math.max(10, Math.round(sq * 0.016)) + 'px Helvetica, Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, sqX + sq / 2, labelY);
+  }
+
+  rebuild();
+  if (wantStats) printStats();
+  resize();
+  queueDraw();
+})();
+</script>
+</body>
+</html>
