@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sorted Back Together</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #e9e4d8; }
+  canvas { display: block; }
+  #cap {
+    position: absolute; left: 12px; bottom: 12px; z-index: 2;
+    background: #e9e4d8; color: #6b5f4a;
+    font-family: Helvetica, Arial, sans-serif;
+    padding: 7px 10px 8px; border-radius: 2px;
+    max-width: calc(100vw - 24px); box-sizing: border-box;
+  }
+  #cap b { display: block; font-size: 13px; font-weight: bold; letter-spacing: 0.02em; color: #241a12; }
+  #cap span { display: block; font-size: 12px; margin-top: 2px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="cap"><b>Sorted Back Together</b><span>Tap to step original, permuted, sorted. B steps the block size.</span></div>
+<script>
+(function () {
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+
+  // Query: ?state=original|permuted|sorted (default sorted)
+  // ?B=<block size in px: 4, 8, 16, 32, 64; default 8>
+  // ?seed=<int> pins the permutation (default 20261208).
+  // ?bare=1 hides the caption and the label line (judging sheet frames).
+  // ?stats=1 prints the measured ledger as JSON on the console.
+  var qs = {};
+  (location.search || '').replace(/^\?/, '').split('&').forEach(function (kv) {
+    var p = kv.split('='); if (p[0]) qs[p[0]] = p[1];
+  });
+  var DEFAULT_SEED = 20261208;
+  var seed = (qs.seed !== undefined && qs.seed !== '') ? (parseInt(qs.seed, 10) || 0) : DEFAULT_SEED;
+  var bare = qs.bare === '1';
+  var wantStats = qs.stats !== undefined && qs.stats !== '';
+  if (bare) {
+    var cap = document.getElementById('cap');
+    if (cap) cap.style.display = 'none';
+  }
+
+// Sorted Back Together (CAL15, NCR2) core computation.
+// Single source of truth: explore.js / stats-run.js / verify-draw.js require
+// this file, and index.html inlines it verbatim (see build-piece.sh).
+// No DOM, no Date, no Math.random. Seeded mulberry32 only.
+//
+// The piece generates its own target image (a disc/face proxy, never a
+// copied photograph), cuts it into blocks of size B, permutes the blocks
+// by seed, then re-registers by sorting blocks by mean tone onto
+// positions sorted by target mean tone.
+//
+// The target is built from FLAT tones: the continuous tone is posterized
+// to LEVELS steps before sampling. That is a pictorial choice (Crow-like
+// flat colour) and it is also what makes the sort a real mechanism rather
+// than a tautology. A plain rank-to-rank match of exact mean tones is
+// the identity: every block's mean tone is its home position's target
+// mean tone, so sorting both sides by the same numbers puts every block
+// home and the sorted field equals the target exactly (correlation 1.0,
+// audit flags F-NCR11). With flat tones, blocks inside one tone tie
+// exactly, and blocks straddling a tone boundary tie whenever they share
+// the same area split; ties among blocks are broken by their order in
+// the shuffled arrangement, ties among positions by scan order, so tied
+// blocks land on tied positions in shuffled order. Swaps among flat
+// blocks are invisible (identical content); swaps among boundary blocks
+// with the same mean but a different internal arrangement are the
+// visible cost of the sort, and the correlation prices them.
+//
+// Correlation is Pearson over all S*S pixels between a reconstructed
+// field and the target. The sorted state is built ONLY by reassigning
+// blocks (F-NCR11): the audit in auditSorted() verifies, from the drawn
+// pixels, that every placed block is a copy of a source block, that the
+// assignment is not the identity, and that the sorted field differs from
+// the target. The sorted state is seed-sensitive only through tie order:
+// the seed moves the permuted state and the tie-break, never the
+// statistic.
+'use strict';
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    var t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Target side in samples. All geometry below is in unit coordinates.
+var S = 256;
+
+// Flat-tone ladder: the target is posterized to LEVELS steps. Pictorial
+// choice, fixed before any measurement: eight flat tones, Crow-like.
+var LEVELS = 8;
+
+function posterize(t) {
+  return Math.round(t * (LEVELS - 1)) / (LEVELS - 1);
+}
+
+function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+function smoothstep(a, b, v) {
+  var t = (v - a) / (b - a);
+  if (t < 0) t = 0;
+  if (t > 1) t = 1;
+  return t * t * (3 - 2 * t);
+}
+
+// The face proxy. x, y in [0, 1). Returns tone in [0, 1], 0 dark, 1 light.
+// Smallest feature: the eye, a disc of diameter 0.10 of the side, so the
+// feature size F is 0.10 * S = 25.6 samples, and F/3 is about 8.5 samples:
+// B = 8 sits at or below feature/3, B = 16 and above do not.
+var EYE_R = 0.05;
+var FEATURE_PX = 2 * EYE_R * S; // 25.6
+
+function faceTone(x, y) {
+  var dx = x - 0.5, dy = y - 0.5;
+  var r = Math.sqrt(dx * dx + dy * dy);
+  // Pale ground: light at the top, darker toward the bottom, vignette
+  // darkening toward the corners.
+  var t = 0.92 - 0.12 * y - 0.06 * smoothstep(0.45, 0.75, r);
+  // Head disc, centre (0.5, 0.47), radius 0.30, lit from the upper left.
+  var hx = (x - 0.5) / 0.30, hy = (y - 0.47) / 0.30;
+  var hr = Math.sqrt(hx * hx + hy * hy);
+  var disc = 0.60 - 0.09 * (hx * 0.55 + hy * 0.83);
+  var m = 1 - smoothstep(0.97, 1.03, hr);
+  t = t * (1 - m) + disc * m;
+  if (hr < 1.0) {
+    // Hair cap: the upper part of the disc, curved lower edge.
+    var hairEdge = -0.45 + 0.30 * hx * hx;
+    if (hy < hairEdge) t = 0.16;
+    // Brows.
+    if (Math.abs(x - 0.385) < 0.055 && Math.abs(y - 0.365) < 0.012) t = 0.12;
+    if (Math.abs(x - 0.615) < 0.055 && Math.abs(y - 0.365) < 0.012) t = 0.12;
+    // Eyes, the smallest feature.
+    var e1 = Math.sqrt(Math.pow((x - 0.385) / EYE_R, 2) + Math.pow((y - 0.44) / EYE_R, 2));
+    var e2 = Math.sqrt(Math.pow((x - 0.615) / EYE_R, 2) + Math.pow((y - 0.44) / EYE_R, 2));
+    if (e1 < 1 || e2 < 1) t = 0.07;
+    // Nose bar.
+    if (Math.abs(x - 0.5) < 0.012 && y > 0.47 && y < 0.56) t = 0.22;
+    // Mouth bar.
+    var mx = (x - 0.5) / 0.085, my = (y - 0.635) / 0.016;
+    if (mx * mx + my * my < 1) t = 0.10;
+    // Cheek highlights, soft light bumps.
+    var c1 = Math.exp(-(Math.pow(x - 0.36, 2) + Math.pow(y - 0.56, 2)) / (2 * 0.06 * 0.06));
+    var c2 = Math.exp(-(Math.pow(x - 0.64, 2) + Math.pow(y - 0.56, 2)) / (2 * 0.06 * 0.06));
+    t = t + 0.05 * Math.max(c1, c2);
+    if (t > 1) t = 1;
+  }
+  return t;
+}
+
+// Second target variant, for the experiment only (never in the piece UI):
+// a plain disc with a dark spot, a light spot and a dark bar. No face.
+// Smallest feature here is the bar height, 0.04 of the side.
+var DISC_FEATURE_PX = 0.04 * S; // 10.2
+
+function discTone(x, y) {
+  var dx = x - 0.5, dy = y - 0.5;
+  var r = Math.sqrt(dx * dx + dy * dy);
+  var t = 0.92 - 0.12 * y - 0.06 * smoothstep(0.45, 0.75, r);
+  var hx = (x - 0.5) / 0.32, hy = (y - 0.5) / 0.32;
+  var hr = Math.sqrt(hx * hx + hy * hy);
+  var disc = 0.55 - 0.08 * (hx * 0.6 + hy * 0.8);
+  var m = 1 - smoothstep(0.97, 1.03, hr);
+  t = t * (1 - m) + disc * m;
+  if (hr < 1.0) {
+    var s1 = Math.sqrt(Math.pow((x - 0.38) / 0.09, 2) + Math.pow((y - 0.42) / 0.09, 2));
+    if (s1 < 1) t = 0.12;
+    var s2 = Math.sqrt(Math.pow((x - 0.64) / 0.07, 2) + Math.pow((y - 0.60) / 0.07, 2));
+    if (s2 < 1) t = 0.92;
+    if (Math.abs(y - 0.5) < 0.02 && x > 0.25 && x < 0.75) t = 0.18;
+  }
+  return t;
+}
+
+var TARGETS = {
+  face: { tone: faceTone, featurePx: FEATURE_PX, label: 'face proxy' },
+  disc: { tone: discTone, featurePx: DISC_FEATURE_PX, label: 'disc proxy' }
+};
+
+// Sample the target on the S x S pixel grid, pixel centres. The sampled
+// tone is posterized: the target IS the flat-tone image, and the block
+// means below are means of the drawn pixels.
+function sampleTarget(toneFn) {
+  var a = new Float64Array(S * S);
+  for (var py = 0; py < S; py++) {
+    for (var px = 0; px < S; px++) {
+      a[py * S + px] = posterize(toneFn((px + 0.5) / S, (py + 0.5) / S));
+    }
+  }
+  return a;
+}
+
+// Block grid for block size B (pixels). B must divide S.
+function blockGrid(B) {
+  var n = S / B;
+  if (n !== Math.floor(n)) throw new Error('B must divide S');
+  return { B: B, n: n, count: n * n };
+}
+
+// Mean tone of every block, in block index order (row-major).
+function blockMeans(target, grid) {
+  var B = grid.B, n = grid.n;
+  var means = new Float64Array(grid.count);
+  for (var by = 0; by < n; by++) {
+    for (var bx = 0; bx < n; bx++) {
+      var sum = 0;
+      for (var y = 0; y < B; y++) {
+        var row = (by * B + y) * S + bx * B;
+        for (var x = 0; x < B; x++) sum += target[row + x];
+      }
+      means[by * n + bx] = sum / (B * B);
+    }
+  }
+  return means;
+}
+
+// Seeded permutation of block indices (Fisher-Yates).
+function permute(seed, count) {
+  var rng = mulberry32(seed);
+  var p = new Int32Array(count);
+  for (var i = 0; i < count; i++) p[i] = i;
+  for (var k = count - 1; k > 0; k--) {
+    var j = Math.floor(rng() * (k + 1));
+    var tmp = p[k]; p[k] = p[j]; p[j] = tmp;
+  }
+  return p;
+}
+
+// Sort assignment: blocks sorted by mean tone onto positions sorted by
+// target mean tone. The sorting statistic is mean tone as drawn (means
+// of the posterized pixels). Ties among blocks are broken by their order
+// in the shuffled arrangement (a stable sort over the permuted scan
+// order); ties among positions are broken by scan order. So tied blocks
+// land on tied positions in shuffled order: a real reassignment, not
+// the identity. Returns assign[destBlock] = sourceBlock.
+// perm is the permutation array, perm[dest] = source block at dest.
+function sortAssign(means, perm) {
+  var count = means.length;
+  // Blocks in shuffled scan order: the block sitting at position d.
+  var blocks = [];
+  for (var d = 0; d < count; d++) blocks.push(perm[d]);
+  // Stable sort by mean tone; Array sort is stable, so ties keep the
+  // shuffled scan order.
+  blocks.sort(function (a, b) { return means[a] - means[b]; });
+  var pos = [];
+  for (var i = 0; i < count; i++) pos.push(i);
+  pos.sort(function (a, b) { return means[a] - means[b]; });
+  var assign = new Int32Array(count);
+  for (var k = 0; k < count; k++) assign[pos[k]] = blocks[k];
+  return assign;
+}
+
+// Rebuild a field from the target by block reassignment.
+// mapping[destBlock] = sourceBlock. Returns a fresh Float64Array.
+function rebuildField(target, grid, mapping) {
+  var B = grid.B, n = grid.n;
+  var out = new Float64Array(S * S);
+  for (var by = 0; by < n; by++) {
+    for (var bx = 0; bx < n; bx++) {
+      var dest = by * n + bx;
+      var src = mapping[dest];
+      var sbx = src % n, sby = (src / n) | 0;
+      for (var y = 0; y < B; y++) {
+        var dRow = (by * B + y) * S + bx * B;
+        var sRow = (sby * B + y) * S + sbx * B;
+        for (var x = 0; x < B; x++) out[dRow + x] = target[sRow + x];
+      }
+    }
+  }
+  return out;
+}
+
+// Pearson correlation between two S x S fields.
+function pearson(a, b) {
+  var n = S * S;
+  var ma = 0, mb = 0;
+  for (var i = 0; i < n; i++) { ma += a[i]; mb += b[i]; }
+  ma /= n; mb /= n;
+  var num = 0, va = 0, vb = 0;
+  for (var j = 0; j < n; j++) {
+    var da = a[j] - ma, db = b[j] - mb;
+    num += da * db; va += da * da; vb += db * db;
+  }
+  return num / Math.sqrt(va * vb);
+}
+
+// F-NCR11 audit of a sorted field, verified from the drawn pixels, not
+// from the assignment record. For every destination block, the checksum
+// of the sorted field inside that block must equal the checksum of the
+// target inside the assigned source block (a block is a copy, never a
+// redraw). The assignment must not be the identity, and the sorted field
+// must differ from the target somewhere. Returns the audit record.
+function auditSorted(target, sorted, grid, assign) {
+  var B = grid.B, n = grid.n;
+  var mismatches = 0, identity = 0, diffPixels = 0, wrongBlocks = 0;
+  function blockSum(field, bx, by) {
+    var s = 0;
+    for (var y = 0; y < B; y++) {
+      var row = (by * B + y) * S + bx * B;
+      for (var x = 0; x < B; x++) s += field[row + x];
+    }
+    return s;
+  }
+  for (var by = 0; by < n; by++) {
+    for (var bx = 0; bx < n; bx++) {
+      var dest = by * n + bx;
+      var src = assign[dest];
+      if (src === dest) identity++;
+      var sbx = src % n, sby = (src / n) | 0;
+      var a = blockSum(sorted, bx, by);
+      var b = blockSum(target, sbx, sby);
+      if (Math.abs(a - b) > 1e-9) mismatches++;
+      // Does the placed block's content differ from the home block's?
+      var wrong = false;
+      for (var y = 0; y < B && !wrong; y++) {
+        var dRow = (by * B + y) * S + bx * B;
+        for (var x = 0; x < B; x++) {
+          if (sorted[dRow + x] !== target[dRow + x]) { wrong = true; break; }
+        }
+      }
+      if (wrong) wrongBlocks++;
+    }
+  }
+  for (var i = 0; i < S * S; i++) {
+    if (sorted[i] !== target[i]) diffPixels++;
+  }
+  var pass = mismatches === 0 && identity < grid.count && diffPixels > 0;
+  return {
+    pass: pass,
+    checksumMismatches: mismatches,
+    identityBlocks: identity,
+    totalBlocks: grid.count,
+    wrongBlocks: wrongBlocks,
+    diffPixels: diffPixels,
+    totalPixels: S * S,
+    failFlag: pass ? null : 'F-NCR11'
+  };
+}
+
+// One full build at a target, seed and block size. Returns the target,
+// the permuted and sorted fields, both correlations, the sort
+// assignment, and the F-NCR11 audit of the sorted field.
+function build(params) {
+  var targetKey = params.target || 'face';
+  var seed = params.seed;
+  var B = params.B;
+  var spec = TARGETS[targetKey];
+  var target = sampleTarget(spec.tone);
+  var grid = blockGrid(B);
+  var means = blockMeans(target, grid);
+  var perm = permute(seed, grid.count);
+  // permuted field: mapping[dest] = perm[dest] (block perm[dest] lands
+  // on position dest).
+  var permuted = rebuildField(target, grid, perm);
+  var assign = sortAssign(means, perm);
+  var sorted = rebuildField(target, grid, assign);
+  var audit = auditSorted(target, sorted, grid, assign);
+  return {
+    target: targetKey, targetLabel: spec.label, seed: seed, B: B,
+    featurePx: spec.featurePx, blocksPerFeature: spec.featurePx / B,
+    gridCount: grid.count,
+    permutedCorrelation: pearson(permuted, target),
+    sortedCorrelation: pearson(sorted, target),
+    permuted: permuted, sorted: sorted, targetField: target,
+    sortAssign: assign, perm: perm, audit: audit
+  };
+}
+
+// Paint a tone field onto a 2D context as a square of side fieldCss,
+// nearest-neighbour upscaled, device-pixel crisp. tones is a Float64Array
+// of S*S values in [0, 1]. putImageData ignores the transform, so device
+// coordinates are used explicitly.
+function paintField(ctx, tones, fieldX, fieldY, fieldCss, dpr) {
+  var dev = Math.max(1, Math.round(fieldCss * dpr));
+  var img = ctx.createImageData(dev, dev);
+  var data = img.data;
+  for (var py = 0; py < dev; py++) {
+    var sy = Math.min(S - 1, (py * S / dev) | 0);
+    var rowBase = sy * S;
+    var outBase = py * dev * 4;
+    for (var px = 0; px < dev; px++) {
+      var sx = Math.min(S - 1, (px * S / dev) | 0);
+      var v = tones[rowBase + sx] * 255;
+      var o = outBase + px * 4;
+      data[o] = v; data[o + 1] = v; data[o + 2] = v; data[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, Math.round(fieldX * dpr), Math.round(fieldY * dpr));
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    mulberry32: mulberry32,
+    S: S, EYE_R: EYE_R, FEATURE_PX: FEATURE_PX, DISC_FEATURE_PX: DISC_FEATURE_PX,
+    faceTone: faceTone, discTone: discTone, TARGETS: TARGETS,
+    sampleTarget: sampleTarget, blockGrid: blockGrid, blockMeans: blockMeans,
+    permute: permute, sortAssign: sortAssign, rebuildField: rebuildField,
+    pearson: pearson, auditSorted: auditSorted, build: build,
+    paintField: paintField
+  };
+}
+
+
+  // Layout-safe pattern (from CAL6 on): the first frame is deferred to
+  // requestAnimationFrame after layout, resize() guards against zero-size
+  // layout, and every resize redraws through rAF, so a late layout size
+  // can never leave a blank canvas. In headless renders without rAF the
+  // fallback calls the frame synchronously. The field build is cheap
+  // (one 256x256 target, a permutation, a sort), so it runs synchronously
+  // at load and the first paint is immediate, never a blank field.
+  var hasRealRaf = (typeof requestAnimationFrame === 'function');
+  var raf = hasRealRaf
+    ? requestAnimationFrame
+    : function (fn) { fn(); };
+
+  var W = 0, H = 0, drawQueued = false;
+  function resize() {
+    var vv = window.visualViewport;
+    var w = Math.round(vv ? vv.width : window.innerWidth);
+    var h = Math.round(vv ? vv.height : window.innerHeight);
+    if (w < 2 || h < 2) return;
+    if (w === W && h === H) return;
+    W = w; H = h;
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    queueDraw();
+  }
+  function queueDraw() {
+    if (drawQueued) return;
+    drawQueued = true;
+    raf(function () { drawQueued = false; draw(); });
+  }
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+  window.addEventListener('resize', resize);
+
+  // Square-composed piece (standing rule from bug:000076): the artwork is a
+  // square of side min(W, H), centered in the viewport. On a phone that
+  // square spans the full width, so the piece reads full-bleed there. The
+  // page ground is the piece's own warm paper, set in CSS above.
+
+  var LABEL = '#6b5f4a';
+  var SEAM = 'rgba(36,26,18,0.28)';
+  var GROUND = '#e9e4d8';
+
+  // ---------------- State: the priced variables only -----------------------
+  // state: original | permuted | sorted. B: block size in px, one of
+  // 4, 8, 16, 32, 64. The seed pins the permutation; the sorted state's
+  // tie-break follows the shuffled order, so the seed moves the sorted
+  // state only through ties.
+  var STATES = ['original', 'permuted', 'sorted'];
+  var B_STOPS = [4, 8, 16, 32, 64];
+  var st = {
+    state: 'sorted',
+    b: 8,
+    built: null
+  };
+  if (qs.state !== undefined && STATES.indexOf(qs.state) >= 0) st.state = qs.state;
+  if (qs.B !== undefined && qs.B !== '') {
+    var b0 = parseInt(qs.B, 10);
+    if (B_STOPS.indexOf(b0) >= 0) st.b = b0;
+  }
+
+  function rebuild() {
+    st.built = build({ target: 'face', seed: seed, B: st.b });
+  }
+
+  function currentField() {
+    if (st.state === 'original') return st.built.targetField;
+    if (st.state === 'permuted') return st.built.permuted;
+    return st.built.sorted;
+  }
+
+  function printStats() {
+    function rnd(x) { return +x.toFixed(4); }
+    function slim(r) {
+      return {
+        B: r.B, grid: (256 / r.B) + 'x' + (256 / r.B),
+        blocksPerFeature: +r.blocksPerFeature.toFixed(2),
+        permutedCorrelation: rnd(r.permutedCorrelation),
+        sortedCorrelation: rnd(r.sortedCorrelation),
+        auditPass: r.audit.pass,
+        auditFailFlag: r.audit.failFlag,
+        identityBlocks: r.audit.identityBlocks,
+        wrongBlocks: r.audit.wrongBlocks,
+        diffPixels: r.audit.diffPixels
+      };
+    }
+    var bStops = B_STOPS.map(function (bb) {
+      return slim(build({ target: 'face', seed: seed, B: bb }));
+    });
+    var b = st.built;
+    var extraSeeds = [20261207, 20261209].map(function (s2) {
+      var r2 = build({ target: 'face', seed: s2, B: 8 });
+      return {
+        seed: s2, permutedCorrelation: rnd(r2.permutedCorrelation),
+        sortedCorrelation: rnd(r2.sortedCorrelation),
+        auditPass: r2.audit.pass, wrongBlocks: r2.audit.wrongBlocks
+      };
+    });
+    var disc = B_STOPS.map(function (bb) {
+      return slim(build({ target: 'disc', seed: seed, B: bb }));
+    });
+    var b8 = bStops[1];
+    var b4 = bStops[0];
+    console.log(JSON.stringify({
+      piece: 'sorted-back-together', cal: 'CAL15', ncr: 'NCR2', seed: seed,
+      defaults: { state: 'sorted', B: 8 },
+      featurePx: FEATURE_PX,
+      current: slim(b),
+      bStops: bStops,
+      extraSeedsAtB8: extraSeeds,
+      discVariant: disc,
+      acceptance: {
+        permutedWithin02AtB4: Math.abs(b4.permutedCorrelation) <= 0.2,
+        permutedAtB4: b4.permutedCorrelation,
+        permutedWithin02AtB8: Math.abs(b8.permutedCorrelation) <= 0.2,
+        permutedAtB8: b8.permutedCorrelation,
+        sortedAtLeast095AtB8: b8.sortedCorrelation >= 0.95,
+        sortedAtB8: b8.sortedCorrelation,
+        auditPassAtB8: b8.auditPass
+      }
+    }));
+  }
+
+  // ---------------- Interaction: priced variables only ---------------------
+  // Tap cycles the state: original, permuted, sorted. B steps the block
+  // size through 4, 8, 16, 32, 64. Arrow keys step state (left/right)
+  // and B (up/down). No drag-to-place puzzle; the sort is the mechanism,
+  // not the viewer's job. Never click-to-reload.
+  function stepState(dir) {
+    var i = STATES.indexOf(st.state);
+    i = (i + dir + STATES.length) % STATES.length;
+    st.state = STATES[i];
+    queueDraw();
+  }
+  function stepB(dir) {
+    var i = B_STOPS.indexOf(st.b);
+    i = (i + dir + B_STOPS.length) % B_STOPS.length;
+    st.b = B_STOPS[i];
+    rebuild();
+    queueDraw();
+  }
+  canvas.addEventListener('pointerup', function () { stepState(1); });
+  window.addEventListener('keydown', function (ev) {
+    if (ev.key === 'b' || ev.key === 'B') { stepB(1); }
+    else if (ev.key === 'ArrowLeft') { stepState(-1); }
+    else if (ev.key === 'ArrowRight') { stepState(1); }
+    else if (ev.key === 'ArrowUp') { stepB(1); }
+    else if (ev.key === 'ArrowDown') { stepB(-1); }
+  });
+
+  // ---------------- Drawing -------------------------------------------------
+  function draw() {
+    if (W < 2 || H < 2) return;
+    var dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio : 1;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = GROUND;
+    ctx.fillRect(0, 0, W, H);
+
+    var sq = Math.min(W, H);
+    var sqX = (W - sq) / 2;
+    var sqY = (H - sq) / 2;
+    var fSide = 0.90 * sq;
+    var fX = sqX + 0.05 * sq;
+    var fY = sqY + 0.03 * sq;
+    var labelY = sqY + 0.965 * sq;
+
+    var b = st.built;
+    paintField(ctx, currentField(), fX, fY, fSide, dpr);
+
+    // Seam lines, drawn as the piece's own cut lines: one hairline per
+    // block boundary. Never a decorative grid.
+    var n = S / st.b;
+    ctx.fillStyle = SEAM;
+    var i;
+    for (i = 1; i < n; i++) {
+      var x = fX + (i * fSide) / n;
+      ctx.fillRect(x - 0.5, fY, 1, fSide);
+      var y = fY + (i * fSide) / n;
+      ctx.fillRect(fX, y - 0.5, fSide, 1);
+    }
+
+    // One quiet label line on the mat (standing census rule, bug:000086):
+    // state and block size only. Numbers live in ?stats and process.md,
+    // not on the piece. If the F-NCR11 audit fails at this B, plain words
+    // say so here: every block is unique, so there is nothing to sort,
+    // and the sorted state is the original image, not a reassignment.
+    if (!bare) {
+      var stateName = st.state.charAt(0).toUpperCase() + st.state.slice(1);
+      var label = stateName + ' · block ' + st.b + ' px';
+      if (st.state === 'sorted' && !b.audit.pass) {
+        label += ' · every block unique, nothing to sort';
+      }
+      ctx.fillStyle = LABEL;
+      ctx.font = Math.max(10, Math.round(sq * 0.016)) + 'px Helvetica, Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, sqX + sq / 2, labelY);
+    }
+  }
+
+  rebuild();
+  if (wantStats) printStats();
+  resize();
+  queueDraw();
+})();
+</script>
+</body>
+</html>
