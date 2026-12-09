@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Midline</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #ece4d0; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  canvas { display: block; }
+  #ctl {
+    display: flex; flex-wrap: wrap; gap: 18px; align-items: center; justify-content: center;
+    padding: 10px 12px 0; box-sizing: border-box; max-width: calc(100vw - 24px);
+    font-family: Helvetica, Arial, sans-serif; font-size: 12px; color: #6b6257;
+  }
+  #ctl label { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
+  #ctl input[type="range"] { width: 110px; accent-color: #2f3a5e; }
+  #ctl output { min-width: 2.6em; text-align: left; font-variant-numeric: tabular-nums; }
+  #cap {
+    padding: 8px 12px 12px; box-sizing: border-box; max-width: calc(100vw - 24px);
+    font-family: Helvetica, Arial, sans-serif; text-align: center;
+  }
+  #cap b { display: block; font-size: 13px; font-weight: bold; letter-spacing: 0.02em; color: #292420; }
+  #cap span { display: block; font-size: 12px; margin-top: 2px; color: #6b6257; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ctl">
+  <label>angle contrast <input id="ac" type="range" min="0" max="90" step="1" value="60"><output id="acv">60&deg;</output></label>
+</div>
+<div id="cap"><b>The Midline</b><span>Drag the seam to move it. Turn the dial and watch the cut become a join.</span></div>
+<script>
+(function () {
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+
+  // Query: ?seam=<0.15-0.85> pins the seam fraction, ?contrast=<0-90> pins
+  // the angle contrast in degrees, ?seed=<int> pins the field seed
+  // (default 20261209, fixed before any measurement).
+  // ?bare=1 hides the caption and the dial (judging sheet frames).
+  // ?stats=1 prints the piece's own ledger to the console.
+  var qs = {};
+  (location.search || '').replace(/^\?/, '').split('&').forEach(function (kv) {
+    var p = kv.split('='); if (p[0]) qs[p[0]] = p[1];
+  });
+  var seed = (qs.seed !== undefined && qs.seed !== '') ? (parseInt(qs.seed, 10) || 0) : 20261209;
+  var bare = qs.bare === '1';
+  if (bare) {
+    var cap = document.getElementById('cap');
+    if (cap) cap.style.display = 'none';
+    var ctl = document.getElementById('ctl');
+    if (ctl) ctl.style.display = 'none';
+  }
+
+  // Layout-safe pattern: the first frame is deferred to requestAnimationFrame
+  // after layout, resize() guards against zero-size layout, and every resize
+  // redraws through rAF, so a late layout size can never leave a blank
+  // canvas. In headless renders without rAF the fallback calls the frame
+  // synchronously. The first frame is scheduled at the END of this IIFE,
+  // after every var assignment below.
+  var raf = (typeof requestAnimationFrame === 'function')
+    ? requestAnimationFrame
+    : function (fn) { fn(); };
+
+  var W = 0, H = 0, drawQueued = false;
+  function resize() {
+    var vv = window.visualViewport;
+    var w = Math.round(vv ? vv.width : window.innerWidth);
+    var h = Math.round(vv ? vv.height : window.innerHeight);
+    if (w < 2 || h < 2) return;
+    if (w === W && h === H) return;
+    W = w; H = h;
+    queueDraw();
+  }
+  function queueDraw() {
+    if (drawQueued) return;
+    drawQueued = true;
+    raf(function () { drawQueued = false; draw(); });
+  }
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+  window.addEventListener('resize', resize);
+
+  // Square centered canvas on a paper ground. The square is the print; the
+  // ground is its mat. On phones the square spans the width.
+  var isPhone = (Math.min(window.screen.width, window.screen.height) < 700) ||
+    (window.innerHeight > window.innerWidth * 1.15);
+  if (isPhone && document.body) document.body.style.background = '#ece4d0';
+
+  var PAPER = '#ece4d0';
+  // Muted strip grounds, warm paper family with sage and dusty blue notes.
+  var STRIPS = ['#ddd2b8', '#c8cbb2', '#d6c2a6', '#c3c8b2', '#d9cdb2', '#cdbfa0'];
+  // Bar palette: indigo, madder, ochre, charcoal, slate blue, sage.
+  // A seam bar keeps one colour across the seam so that at contrast zero
+  // it reads continuous. Filler bars are composed inside one field only,
+  // so they carry that field's palette: the left field leans indigo and
+  // charcoal, the right field leans madder and ochre.
+  var COLORS = ['#2f3a5e', '#a03d28', '#bd8a2f', '#2c2620', '#5a6d84', '#6f7d5c'];
+  var CW = [0.28, 0.50, 0.68, 0.80, 0.92, 1.00]; // cumulative weights
+  var SEAMBAR = '#232c47'; // the parallel bar that reinforces the seam
+
+  var K = 30; // bars in the seam-anchored family
+  var KTOP = 10; // extra family lines above the square, seen as corner bars
+  var ANGLE_LEFT = -28; // degrees, fixed program for the left field
+  var DEFAULT_SEAM = 0.5;
+  var DEFAULT_CONTRAST = 60; // degrees; right angle = left + contrast
+
+  var seam = DEFAULT_SEAM;
+  if (qs.seam !== undefined && qs.seam !== '') {
+    var ps = parseFloat(qs.seam);
+    if (isFinite(ps) && ps >= 0.15 && ps <= 0.85) seam = ps;
+  }
+  var contrast = DEFAULT_CONTRAST;
+  if (qs.contrast !== undefined && qs.contrast !== '') {
+    var pc = parseFloat(qs.contrast);
+    if (isFinite(pc) && pc >= 0 && pc <= 90) contrast = pc;
+  }
+
+  // mulberry32: small deterministic PRNG, fixed seed, fixed call order.
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Segment of the infinite line through (ax, ay) with unit direction
+  // (dx, dy) that lies inside the field rectangle x in [x0, x1],
+  // y in [0, side]. Returns null when the line misses the field. Bars are
+  // composed as line segments clipped to their field: truncation by
+  // construction, never a continuous bar drawn and masked.
+  function lineInField(ax, ay, dx, dy, x0, x1, side) {
+    var lo = -Infinity, hi = Infinity;
+    if (dx > 1e-9) { lo = Math.max(lo, (x0 - ax) / dx); hi = Math.min(hi, (x1 - ax) / dx); }
+    else if (dx < -1e-9) { lo = Math.max(lo, (x1 - ax) / dx); hi = Math.min(hi, (x0 - ax) / dx); }
+    else if (ax < x0 || ax > x1) return null;
+    if (dy > 1e-9) { lo = Math.max(lo, (0 - ay) / dy); hi = Math.min(hi, (side - ay) / dy); }
+    else if (dy < -1e-9) { lo = Math.max(lo, (side - ay) / dy); hi = Math.min(hi, (0 - ay) / dy); }
+    else if (ay < 0 || ay > side) return null;
+    if (lo > hi) return null;
+    return { x1: ax + dx * lo, y1: ay + dy * lo, x2: ax + dx * hi, y2: ay + dy * hi };
+  }
+
+  // Build the whole composition from the seed, in fixed rng call order, so
+  // every state (seam, contrast) is deterministic. Each field is one family
+  // of parallel lines at its program angle, spaced along the seam. A line
+  // whose seam crossing falls inside the square is a seam bar: two
+  // segments, one per field, meeting at the seam, each clipped to its own
+  // field. Lines whose seam crossing falls above the square still show
+  // inside the square, as short pieces in the top corners the seam bars
+  // never reach: same family, same clipping, no separate filler population.
+  // The right angle is always the left angle plus the contrast, so at
+  // contrast zero the two segments of a seam bar are collinear and the bar
+  // reads continuous across the seam, and at contrast above zero they turn
+  // at the seam and the cut reads.
+  function pickColor(rng, weights) {
+    var r = rng(), ci = 0;
+    while (ci < weights.length - 1 && r > weights[ci]) ci++;
+    return COLORS[ci];
+  }
+
+  function build(side) {
+    var rng = mulberry32(seed);
+    var sx = seam * side;
+    var deg = Math.PI / 180;
+    var aL = ANGLE_LEFT * deg;
+    var aR = (ANGLE_LEFT + contrast) * deg;
+
+    // Strip ground band cuts: five interior boundaries, slight jitter.
+    var base = [0.16, 0.34, 0.52, 0.68, 0.84];
+    var cuts = [];
+    for (var i = 0; i < 5; i++) cuts.push(base[i] + (rng() * 2 - 1) * 0.02);
+
+    var bars = [];
+    for (var k = -KTOP; k < K; k++) {
+      var yk = (k + 0.5) * side / K + (rng() * 2 - 1) * (side / K) * 0.18;
+      var w = (5 + rng() * 13) * (side / 720);
+      var col = pickColor(rng, CW);
+      var el = rng() < 0.7 ? 1 : 0.35 + rng() * 0.4;
+      var er = rng() < 0.7 ? 1 : 0.35 + rng() * 0.4;
+      var atSeam = yk >= 0 && yk <= side;
+      var dLx = -Math.cos(aL), dLy = -Math.sin(aL);
+      var dRx = Math.cos(aR), dRy = Math.sin(aR);
+      var segL = lineInField(sx, yk, dLx, dLy, 0, sx, side);
+      var segR = lineInField(sx, yk, dRx, dRy, sx, side, side);
+      if (!segL && !segR) continue;
+      // Stubs shorten seam bars from the outer end toward the seam; the
+      // seam end stays exactly on the seam.
+      if (segL && atSeam && el < 1) {
+        segL.x2 = segL.x1 + (segL.x2 - segL.x1) * el;
+        segL.y2 = segL.y1 + (segL.y2 - segL.y1) * el;
+      }
+      if (segR && atSeam && er < 1) {
+        segR.x2 = segR.x1 + (segR.x2 - segR.x1) * er;
+        segR.y2 = segR.y1 + (segR.y2 - segR.y1) * er;
+      }
+      bars.push({ y: yk, w: w, col: col, turn: contrast, atSeam: atSeam, l: segL, r: segR });
+    }
+    return { sx: sx, cuts: cuts, bars: bars };
+  }
+
+  // The piece measures its own acceptance numbers from the built geometry.
+  // crossings: any segment whose span crosses the seam line. violations:
+  // any segment endpoint outside its own field. Both must be zero: the
+  // bars are truncated by construction. alignment: fraction of seam bars
+  // whose two segments are collinear (turn under 2 degrees), the join
+  // proxy: 1 at contrast zero, 0 otherwise. ownershipFlip is a DERIVED
+  // proxy: the fraction of seam bars whose turn across the seam exceeds
+  // 45 degrees, the sharp corner where border ownership reverses. It is a
+  // label on a measured angle, not a measured perception.
+  function ledger(comp, side) {
+    var sx = comp.sx, eps = 0.6;
+    var crossings = 0, violations = 0, segs = 0, truncated = 0;
+    var aligned = 0, flipped = 0, seamBars = 0;
+    for (var i = 0; i < comp.bars.length; i++) {
+      var b = comp.bars[i];
+      if (b.atSeam) {
+        seamBars++;
+        if (b.turn < 2) aligned++;
+        if (b.turn > 45) flipped++;
+      }
+      var parts = [[b.l, 0, sx], [b.r, sx, side]];
+      for (var p = 0; p < 2; p++) {
+        var s = parts[p][0];
+        if (!s) continue;
+        segs++;
+        var x0 = parts[p][1], x1 = parts[p][2];
+        if (s.x1 < x0 - eps || s.x1 > x1 + eps || s.x2 < x0 - eps || s.x2 > x1 + eps) crossings++;
+        if (s.y1 < -eps || s.y1 > side + eps || s.y2 < -eps || s.y2 > side + eps) violations++;
+        if (b.atSeam) truncated++;
+      }
+    }
+    return {
+      seed: seed, seam: +seam.toFixed(3), contrastDeg: contrast,
+      angleLeftDeg: ANGLE_LEFT, angleRightDeg: ANGLE_LEFT + contrast,
+      angleResetDeg: contrast,
+      bars: comp.bars.length, seamBars: seamBars, segments: segs,
+      truncatedAtSeam: truncated,
+      crossings: crossings, violations: violations,
+      seamFraction: +(crossings / Math.max(1, segs)).toFixed(4),
+      alignmentFrac: seamBars ? +(aligned / seamBars).toFixed(4) : 0,
+      ownershipFlipDerived: seamBars ? +(flipped / seamBars).toFixed(4) : 0,
+      failureFlag: (crossings === 0 && violations === 0) ? 'OK' : 'FAIL'
+    };
+  }
+
+  function draw() {
+    if (W < 2 || H < 2) return;
+    var dpr = window.devicePixelRatio || 1;
+    // Square print: side fits the viewport minus room for the dial and label.
+    var side = Math.max(100, Math.min(W - 24, H - (bare ? 24 : 150)));
+    var cw = Math.round(side * dpr), ch = Math.round(side * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+    canvas.style.width = side + 'px';
+    canvas.style.height = side + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = PAPER;
+    ctx.fillRect(0, 0, side, side);
+
+    var comp = build(side);
+    var sx = comp.sx;
+
+    // Strip grounds: horizontal bands across the whole square.
+    var y0 = 0;
+    for (var i = 0; i < 6; i++) {
+      var y1 = (i < 5) ? comp.cuts[i] * side : side;
+      ctx.fillStyle = STRIPS[i];
+      ctx.fillRect(0, y0, side, y1 - y0 + 0.5);
+      y0 = y1;
+    }
+
+    // Bars: one stroke per field segment, butt caps so the cut end at the
+    // seam is a clean edge. Corner pieces are strokes of the same family.
+    ctx.lineCap = 'butt';
+    for (var k = 0; k < comp.bars.length; k++) {
+      var b = comp.bars[k];
+      ctx.strokeStyle = b.col;
+      ctx.lineWidth = b.w;
+      if (b.l) {
+        ctx.beginPath();
+        ctx.moveTo(b.l.x1, b.l.y1);
+        ctx.lineTo(b.l.x2, b.l.y2);
+        ctx.stroke();
+      }
+      if (b.r) {
+        ctx.beginPath();
+        ctx.moveTo(b.r.x1, b.r.y1);
+        ctx.lineTo(b.r.x2, b.r.y2);
+        ctx.stroke();
+      }
+    }
+
+    // Seam reinforcement: one vertical bar in the right field, parallel to
+    // the seam, full height, drawn over the field bars. Its strength
+    // follows the cut: at contrast zero it fades out entirely, so the
+    // join state is not undermined by a drawn seam line.
+    var sw = 9 * (side / 720);
+    ctx.save();
+    ctx.globalAlpha = contrast / 90;
+    ctx.fillStyle = SEAMBAR;
+    ctx.fillRect(sx + 16 * (side / 720), 0, sw, side);
+    ctx.restore();
+
+    if (qs.stats !== undefined && qs.stats !== '') {
+      console.log(JSON.stringify(ledger(comp, side)));
+    }
+  }
+
+  // The dial: the only control besides the seam drag. State lives here,
+  // initialised from the query params; the slider is synced from state
+  // and reports back on input. In headless renders the elements are shims
+  // and no input fires, so state stays param-driven.
+  function syncDial() {
+    var el = document.getElementById('ac');
+    var out = document.getElementById('acv');
+    if (el) { try { el.value = String(contrast); } catch (e) {} }
+    if (out) { try { out.textContent = contrast + '°'; } catch (e) {} }
+  }
+  var acEl = document.getElementById('ac');
+  if (acEl && acEl.addEventListener) {
+    acEl.addEventListener('input', function () {
+      var v = parseFloat(acEl.value);
+      if (isFinite(v) && v >= 0 && v <= 90) { contrast = v; syncDial(); queueDraw(); }
+    });
+  }
+  syncDial();
+
+  // Seam drag: press anywhere on the canvas and drag; the seam follows
+  // the pointer x, clamped to the priced range 0.15 to 0.85.
+  var dragging = false;
+  function seamFromEvent(ev) {
+    var x = (ev.clientX !== undefined) ? ev.clientX : 0;
+    var r = { left: 0 };
+    try { r = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : r; } catch (e) {}
+    var side = (r.width && r.width > 0) ? r.width : (canvas.width || 1);
+    var f = (x - (r.left || 0)) / side;
+    if (f < 0.15) f = 0.15;
+    if (f > 0.85) f = 0.85;
+    return f;
+  }
+  function onDown(ev) {
+    dragging = true;
+    seam = seamFromEvent(ev);
+    queueDraw();
+    if (ev.preventDefault) ev.preventDefault();
+  }
+  function onMove(ev) {
+    if (!dragging) return;
+    seam = seamFromEvent(ev);
+    queueDraw();
+  }
+  function onUp() { dragging = false; }
+  if (canvas.addEventListener) {
+    canvas.addEventListener('pointerdown', onDown);
+    canvas.addEventListener('pointermove', onMove);
+    canvas.addEventListener('pointerup', onUp);
+    canvas.addEventListener('pointercancel', onUp);
+    try { canvas.style.cursor = 'ew-resize'; } catch (e) {}
+  }
+
+  raf(resize); // first frame deferred to rAF after layout; see note above
+})();
+</script>
+</body>
+</html>
