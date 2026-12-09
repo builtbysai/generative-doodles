@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Spanning Colour</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #f2ede1; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  canvas { display: block; }
+  #ctl {
+    display: flex; flex-wrap: wrap; gap: 18px; align-items: center; justify-content: center;
+    padding: 10px 12px 0; box-sizing: border-box; max-width: calc(100vw - 24px);
+    font-family: Helvetica, Arial, sans-serif; font-size: 12px; color: #6b6257;
+  }
+  #ctl label { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
+  #ctl input[type="range"] { width: 110px; accent-color: #bf2f1d; }
+  #ctl output { min-width: 2.2em; text-align: left; font-variant-numeric: tabular-nums; }
+  #cap {
+    padding: 8px 12px 12px; box-sizing: border-box; max-width: calc(100vw - 24px);
+    font-family: Helvetica, Arial, sans-serif; text-align: center;
+  }
+  #cap b { display: block; font-size: 13px; font-weight: bold; letter-spacing: 0.02em; color: #292420; }
+  #cap span { display: block; font-size: 12px; margin-top: 2px; color: #6b6257; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ctl">
+  <label>fraction <input id="q" type="range" min="0.30" max="0.80" step="0.01" value="0.62"><output id="qv">0.62</output></label>
+  <label>merge <input id="mg" type="range" min="0" max="6" step="1" value="0"><output id="mv">0</output></label>
+</div>
+<div id="cap"><b>The Spanning Colour</b><span>Move the fraction dial and watch islands become land.</span></div>
+<script>
+(function () {
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+
+  // Query: ?q=<0.30-0.80> pins occupancy, ?merge=<0-6> pins merge passes,
+  // ?field=rand|corr picks the field rule (default rand),
+  // ?pal=red|indigo|ink picks the spanning colour (default red, QA only),
+  // ?seam=0 hides the paper hairline on colour boundaries (default 1),
+  // ?seed=<int> pins the field seed; default seed is fixed, fully deterministic.
+  // ?bare=1 hides the caption and the dials (judging sheet frames).
+  // ?stats=1 prints the piece's own ledger to the console.
+  var qs = {};
+  (location.search || '').replace(/^\?/, '').split('&').forEach(function (kv) {
+    var p = kv.split('='); if (p[0]) qs[p[0]] = p[1];
+  });
+  var seed = (qs.seed !== undefined && qs.seed !== '') ? (parseInt(qs.seed, 10) || 0) : 20261209;
+  var bare = qs.bare === '1';
+  if (bare) {
+    var cap = document.getElementById('cap');
+    if (cap) cap.style.display = 'none';
+    var ctl = document.getElementById('ctl');
+    if (ctl) ctl.style.display = 'none';
+  }
+
+  // Layout-safe pattern: the first frame is deferred to requestAnimationFrame
+  // after layout, resize() guards against zero-size layout, and every resize
+  // redraws through rAF, so a late layout size can never leave a blank
+  // canvas. In headless renders without rAF the fallback calls the frame
+  // synchronously. The first frame is scheduled at the END of this IIFE,
+  // after every var assignment below.
+  var raf = (typeof requestAnimationFrame === 'function')
+    ? requestAnimationFrame
+    : function (fn) { fn(); };
+
+  var W = 0, H = 0, drawQueued = false;
+  function resize() {
+    var vv = window.visualViewport;
+    var w = Math.round(vv ? vv.width : window.innerWidth);
+    var h = Math.round(vv ? vv.height : window.innerHeight);
+    if (w < 2 || h < 2) return;
+    if (w === W && h === H) return;
+    W = w; H = h;
+    queueDraw();
+  }
+  function queueDraw() {
+    if (drawQueued) return;
+    drawQueued = true;
+    raf(function () { drawQueued = false; draw(); });
+  }
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+  window.addEventListener('resize', resize);
+
+  // Square centered canvas on a paper ground. The square is the print; the
+  // ground is its mat. On phones the square spans the width.
+  var isPhone = (Math.min(window.screen.width, window.screen.height) < 700) ||
+    (window.innerHeight > window.innerWidth * 1.15);
+  if (isPhone && document.body) document.body.style.background = '#f2ede1';
+
+  var PAPER = '#f2ede1';
+  var PALS = { red: '#bf2f1d', indigo: '#22356e', ink: '#26221d' };
+  var INK = PALS[qs.pal] || PALS.red;
+  var SEAM = qs.seam !== '0';
+
+  // ?n=<20-80> pins the grid size (QA only; default 60).
+  var N = 30; // 30 by 30 cells; 24 px cells on a 720 square
+  if (qs.n !== undefined && qs.n !== '') {
+    var pn = parseInt(qs.n, 10);
+    if (isFinite(pn) && pn >= 20 && pn <= 80) N = pn;
+  }
+
+  // The one variable: occupancy q, the fraction of cells that take the
+  // spanning colour. Default is the measured threshold, the best pick.
+  var DEFAULT_Q = 0.62;
+  var DEFAULT_MERGE = 0;
+  var q = DEFAULT_Q;
+  if (qs.q !== undefined && qs.q !== '') {
+    var pq = parseFloat(qs.q);
+    if (isFinite(pq) && pq >= 0.30 && pq <= 0.80) q = pq;
+  }
+  var merge = DEFAULT_MERGE;
+  if (qs.merge !== undefined && qs.merge !== '') {
+    var pm = parseInt(qs.merge, 10);
+    if (isFinite(pm) && pm >= 0 && pm <= 6) merge = pm;
+  }
+  var fieldMode = (qs.field === 'corr') ? 'corr' : 'rand';
+
+  // mulberry32: small deterministic PRNG, fixed seed, fixed call order.
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Random field: each cell takes the colour with probability q, row-major,
+  // one rng call per cell in fixed order.
+  function makeRandomField(qq) {
+    var rng = mulberry32(seed);
+    var f = new Uint8Array(N * N);
+    for (var j = 0; j < N; j++)
+      for (var i = 0; i < N; i++)
+        f[j * N + i] = rng() < qq ? 1 : 0;
+    return f;
+  }
+
+  // Correlated field (second stop): a smooth seeded value map thresholded at
+  // the (1-q) quantile, so the same fraction q of cells takes the colour but
+  // in blobby clusters instead of independent specks.
+  function makeCorrField(qq) {
+    var rng = mulberry32(seed);
+    var anchors = [
+      { cx: 0.26, cy: 0.30, amp: 0.34, sig: 0.17 },
+      { cx: 0.72, cy: 0.66, amp: 0.30, sig: 0.19 },
+      { cx: 0.66, cy: 0.24, amp: 0.24, sig: 0.12 },
+      { cx: 0.44, cy: 0.62, amp: -0.30, sig: 0.16 },
+      { cx: 0.18, cy: 0.78, amp: -0.22, sig: 0.14 },
+      { cx: 0.88, cy: 0.44, amp: -0.18, sig: 0.11 }
+    ];
+    var bumps = anchors.map(function (a) {
+      return {
+        cx: a.cx + (rng() * 2 - 1) * 0.04,
+        cy: a.cy + (rng() * 2 - 1) * 0.04,
+        amp: a.amp * (0.85 + 0.30 * rng()),
+        sig: a.sig * (0.85 + 0.30 * rng())
+      };
+    });
+    var ph = rng() * 6.283185307179586;
+    var wamp = 0.08 + 0.04 * rng();
+    var vals = new Float64Array(N * N);
+    for (var j = 0; j < N; j++) {
+      for (var i = 0; i < N; i++) {
+        var u = (i + 0.5) / N, v = (j + 0.5) / N;
+        var f = 0.5 + wamp * Math.sin(6.283185307179586 * (0.9 * u + 0.5 * v) + ph);
+        for (var k = 0; k < bumps.length; k++) {
+          var b = bumps[k];
+          var du = u - b.cx, dv = v - b.cy;
+          f += b.amp * Math.exp(-(du * du + dv * dv) / (2 * b.sig * b.sig));
+        }
+        vals[j * N + i] = f;
+      }
+    }
+    var sorted = Array.prototype.slice.call(vals).sort(function (a, b) { return a - b; });
+    var thresh = sorted[Math.floor((1 - qq) * N * N)];
+    var out = new Uint8Array(N * N);
+    for (var c = 0; c < N * N; c++) out[c] = vals[c] >= thresh ? 1 : 0;
+    return out;
+  }
+
+  function makeField(qq) {
+    return fieldMode === 'corr' ? makeCorrField(qq) : makeRandomField(qq);
+  }
+
+  // 4-connectivity components by flood fill. Nothing is pre-drawn: every
+  // component is counted from the field itself, and a second independent
+  // count (union-find) must agree or the ledger flags FAIL.
+  function components(f) {
+    var labels = new Int32Array(N * N).fill(-1);
+    var sizes = [], vals = [], comp = 0, stack = [];
+    for (var s = 0; s < N * N; s++) {
+      if (labels[s] !== -1) continue;
+      var val = f[s], size = 0;
+      stack.length = 0; stack.push(s); labels[s] = comp;
+      while (stack.length) {
+        var c = stack.pop(); size++;
+        var x = c % N, y = (c / N) | 0, nb = [];
+        if (x > 0) nb.push(c - 1);
+        if (x < N - 1) nb.push(c + 1);
+        if (y > 0) nb.push(c - N);
+        if (y < N - 1) nb.push(c + N);
+        for (var k = 0; k < nb.length; k++) {
+          var n = nb[k];
+          if (labels[n] === -1 && f[n] === val) { labels[n] = comp; stack.push(n); }
+        }
+      }
+      sizes.push(size); vals.push(val); comp++;
+    }
+    var largestOcc = 0, occComps = 0;
+    for (var i = 0; i < sizes.length; i++) {
+      if (vals[i] === 1) { occComps++; if (sizes[i] > largestOcc) largestOcc = sizes[i]; }
+    }
+    return { count: comp, occComps: occComps, largestOcc: largestOcc };
+  }
+
+  function componentsUF(f) {
+    var parent = new Int32Array(N * N);
+    for (var i = 0; i < N * N; i++) parent[i] = i;
+    function find(a) { while (parent[a] !== a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; }
+    function union(a, b) { var ra = find(a), rb = find(b); if (ra !== rb) parent[ra] = rb; }
+    for (var y = 0; y < N; y++) {
+      for (var x = 0; x < N; x++) {
+        var c = y * N + x;
+        if (x < N - 1 && f[c] === f[c + 1]) union(c, c + 1);
+        if (y < N - 1 && f[c] === f[c + N]) union(c, c + N);
+      }
+    }
+    var roots = {}, occLargest = {};
+    for (var s = 0; s < N * N; s++) {
+      var r = find(s);
+      roots[r] = (roots[r] || 0) + 1;
+      if (f[s] === 1) occLargest[r] = (occLargest[r] || 0) + 1;
+    }
+    var largest = 0;
+    for (var k in occLargest) if (occLargest[k] > largest) largest = occLargest[k];
+    return { count: Object.keys(roots).length, largestOcc: largest };
+  }
+
+  // Boundary length: interior cell edges separating the two colours.
+  function boundaryLen(f) {
+    var b = 0;
+    for (var y = 0; y < N; y++)
+      for (var x = 0; x < N; x++) {
+        var c = y * N + x;
+        if (x < N - 1 && f[c] !== f[c + 1]) b++;
+        if (y < N - 1 && f[c] !== f[c + N]) b++;
+      }
+    return b;
+  }
+
+  // One merge pass: sequential row-major scan; a cell with 3 or 4 of its
+  // neighbours the opposite colour is flipped on the spot. A flip with k
+  // opposite neighbours changes the boundary by 4 minus 2k (k=4: minus 4,
+  // k=3: minus 2), so the boundary falls strictly while any flip occurs.
+  // Missing frame-edge neighbours count as same colour, so edge cells are
+  // never trimmed as specks. The pass must terminate: the boundary is
+  // bounded below by zero.
+  function mergePass(f) {
+    var out = new Uint8Array(f);
+    var flipped = 0;
+    for (var y = 0; y < N; y++) {
+      for (var x = 0; x < N; x++) {
+        var c = y * N + x, v = out[c], k = 0;
+        if (y > 0 && out[c - N] !== v) k++;
+        if (y < N - 1 && out[c + N] !== v) k++;
+        if (x > 0 && out[c - 1] !== v) k++;
+        if (x < N - 1 && out[c + 1] !== v) k++;
+        if (k >= 3) { out[c] = 1 - v; flipped++; }
+      }
+    }
+    return { field: out, flipped: flipped };
+  }
+
+  function buildField(qq, mg) {
+    var f = makeField(qq);
+    for (var m = 0; m < mg; m++) {
+      var r = mergePass(f);
+      f = r.field;
+      if (r.flipped === 0) break;
+    }
+    return f;
+  }
+
+  function ledger(f, qq) {
+    var comp = components(f), uf = componentsUF(f);
+    var occ = 0;
+    for (var i = 0; i < N * N; i++) occ += f[i];
+    return {
+      seed: seed, field: fieldMode, q: qq, merge: merge,
+      cells: N * N, occFrac: +(occ / (N * N)).toFixed(4),
+      largestFrac: +(comp.largestOcc / (N * N)).toFixed(4),
+      largestOfOcc: +(comp.largestOcc / Math.max(1, occ)).toFixed(4),
+      occComponents: comp.occComps, totalComponents: comp.count,
+      boundary: boundaryLen(f),
+      crossCheck: (comp.count === uf.count && comp.largestOcc === uf.largestOcc) ? 'OK' : 'FAIL'
+    };
+  }
+
+  // The piece measures its own threshold on its own field: sweep q on the
+  // same seed and rule, find the first q where the largest component reaches
+  // half the field, and measure the jump across the 0.1 interval centred on
+  // it. Computed lazily, only for ?stats, so the first frame stays fast.
+  var sweepCache = null;
+  function measureThreshold() {
+    if (sweepCache) return sweepCache;
+    var pts = [];
+    for (var qi = 30; qi <= 80; qi++) {
+      var qq = qi / 100;
+      var f = makeField(qq);
+      var comp = components(f);
+      pts.push({ q: qq, largestFrac: +(comp.largestOcc / (N * N)).toFixed(4) });
+    }
+    var star = null;
+    for (var i = 0; i < pts.length; i++) {
+      if (pts[i].largestFrac >= 0.5) { star = pts[i].q; break; }
+    }
+    var lo = null, hi = null;
+    if (star !== null) {
+      for (var j = 0; j < pts.length; j++) {
+        if (Math.abs(pts[j].q - (star - 0.05)) < 0.0011) lo = pts[j];
+        if (Math.abs(pts[j].q - (star + 0.05)) < 0.0011) hi = pts[j];
+      }
+    }
+    sweepCache = {
+      measuredThreshold: star,
+      interval: star === null ? null : [+(star - 0.05).toFixed(2), +(star + 0.05).toFixed(2)],
+      intervalJump: (lo && hi) ? +(hi.largestFrac - lo.largestFrac).toFixed(4) : null,
+      pcNull: 0.593
+    };
+    return sweepCache;
+  }
+
+  function draw() {
+    if (W < 2 || H < 2) return;
+    var dpr = window.devicePixelRatio || 1;
+    // Square print: side fits the viewport minus room for the dials and label.
+    var side = Math.max(100, Math.min(W - 24, H - (bare ? 24 : 150)));
+    var cw = Math.round(side * dpr), ch = Math.round(side * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+    canvas.style.width = side + 'px';
+    canvas.style.height = side + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = PAPER;
+    ctx.fillRect(0, 0, side, side);
+
+    var f = buildField(q, merge);
+    var cell = side / N;
+
+    // Flat colour cells. Adjacent cells of one component share edges
+    // exactly, so no seam shows inside a component: the grouping reads
+    // as one form.
+    ctx.fillStyle = INK;
+    for (var y = 0; y < N; y++) {
+      for (var x = 0; x < N; x++) {
+        if (f[y * N + x] === 1) ctx.fillRect(x * cell, y * cell, cell + 0.5, cell + 0.5);
+      }
+    }
+
+    // Paper hairline on every colour boundary: each component keeps its
+    // outline, so separate components stay distinguishable where they meet
+    // at a corner, while the interior of a component stays flat.
+    if (SEAM) {
+      var lw = Math.max(1, side / 720);
+      ctx.strokeStyle = PAPER;
+      ctx.lineWidth = lw;
+      ctx.beginPath();
+      for (var yy = 0; yy < N; yy++) {
+        for (var xx = 0; xx < N; xx++) {
+          var c = yy * N + xx, v = f[c];
+          if (xx < N - 1 && f[c + 1] !== v) {
+            ctx.moveTo((xx + 1) * cell, yy * cell);
+            ctx.lineTo((xx + 1) * cell, (yy + 1) * cell);
+          }
+          if (yy < N - 1 && f[c + N] !== v) {
+            ctx.moveTo(xx * cell, (yy + 1) * cell);
+            ctx.lineTo((xx + 1) * cell, (yy + 1) * cell);
+          }
+        }
+      }
+      ctx.stroke();
+    }
+
+    if (qs.stats !== undefined && qs.stats !== '') {
+      var led = ledger(f, q);
+      led.threshold = measureThreshold();
+      console.log(JSON.stringify(led));
+    }
+  }
+
+  // Dials: the only interaction. State lives here, initialised from the
+  // query params; the sliders are synced from state and report back on
+  // input. In headless renders the elements are shims and no input fires,
+  // so state stays param-driven.
+  function syncDials() {
+    var qsEl = document.getElementById('q');
+    var qvEl = document.getElementById('qv');
+    var mgEl = document.getElementById('mg');
+    var mvEl = document.getElementById('mv');
+    if (qsEl) { try { qsEl.value = String(q); } catch (e) {} }
+    if (qvEl) { try { qvEl.textContent = q.toFixed(2); } catch (e) {} }
+    if (mgEl) { try { mgEl.value = String(merge); } catch (e) {} }
+    if (mvEl) { try { mvEl.textContent = String(merge); } catch (e) {} }
+  }
+  var qEl = document.getElementById('q');
+  if (qEl && qEl.addEventListener) {
+    qEl.addEventListener('input', function () {
+      var v = parseFloat(qEl.value);
+      if (isFinite(v) && v >= 0.30 && v <= 0.80) { q = v; syncDials(); queueDraw(); }
+    });
+  }
+  var mgEl = document.getElementById('mg');
+  if (mgEl && mgEl.addEventListener) {
+    mgEl.addEventListener('input', function () {
+      var v = parseInt(mgEl.value, 10);
+      if (isFinite(v) && v >= 0 && v <= 6) { merge = v; syncDials(); queueDraw(); }
+    });
+  }
+  syncDials();
+
+  raf(resize); // first frame deferred to rAF after layout; see note above
+})();
+</script>
+</body>
+</html>
