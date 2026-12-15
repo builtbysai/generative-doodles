@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Finding Balance</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #14161c; }
+  #c { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+// Finding Balance (CAL28 experiment, LCK7 / PP7902).
+// One visual question: where is "balanced" when the threads themselves
+// are unequal?
+// Mechanism, strip model (derived, F-LCK5): a crossing cell of pitch p
+// holds a vertical warp strip of width c1*p and a horizontal weft strip
+// of height c2*p. The warp-only part c1*(1-c2) always shows warp, the
+// weft-only part (1-c1)*c2 always shows weft, the overlap c1*c2 is owned
+// by whichever thread the draft puts on top, and (1-c1)*(1-c2) stays open
+// ground. With q the fraction of crossings drafted warp-over, visible
+// areas are Vw = c1*(1-c2*(1-q)) and Vf = c2*(1-c1*q). Balance Vw = Vf
+// gives the functional (derived, F-LCK6)
+//   q* = (c2 - c1 + c1*c2) / (2*c1*c2),
+// which is 0.5 only for square cover. Warp-heavy cover (0.9, 0.5)
+// balances at q near 0.06: almost every crossing can be drafted
+// weft-over and the warp still shows as much as the weft.
+// The picture is the search: q sweeps across the frame, low at the left
+// edge to high at the right, bent by a slow wave so the balance front is
+// a sinuous river running edge to edge rather than a chart line. Each
+// crossing is assigned warp-over by an 8x8 Bayer threshold against the
+// local q, then drawn with the honest strip partition above. A rust
+// contour marks where local q equals q*; a pale ghost contour marks
+// q = 0.5, where intuition says balance should be. In the warp-heavy
+// state the two rivers sit far apart; at square cover they coincide.
+// Tap cycles the four cover stops. Drag sideways shifts the q sweep,
+// the priced search. Pitch is a fixed 14 CSS px at every frame size so
+// the grain does not coarsen on desktop. Deterministic: no clock, no
+// randomness, fixed first frame. Census lives in ?stats only.
+var PITCH = 14;
+var WARP = [34, 45, 94];     // indigo
+var WEFT = [233, 218, 188];   // cream
+var GROUND = [20, 22, 28];    // dark open ground
+var RUST = [196, 84, 44];
+var GHOST = [238, 240, 244];
+// Cover stops (c1 warp cover, c2 weft cover).
+var STOPS = [[0.9, 0.5], [0.7, 0.5], [0.7, 0.7], [0.5, 0.9]];
+// q sweep across the frame: q = Q0 + QSPAN*u + wave(v) + shift.
+var Q0 = -0.06, QSPAN = 1.12;
+
+var params = new URLSearchParams(location.search);
+var bare = params.get("bare") === "1";
+var statsMode = params.get("stats") === "1";
+var stateIndex = 0;
+var shift = 0;
+if (params.get("state") !== null) {
+  var sp = parseInt(params.get("state"), 10);
+  if (sp >= 0 && sp <= 3) stateIndex = sp;
+}
+if (params.get("shift") !== null) {
+  var shp = parseFloat(params.get("shift"));
+  if (isFinite(shp)) shift = Math.max(-0.7, Math.min(0.7, shp));
+}
+if (params.get("pitch") !== null) {
+  var pp = parseFloat(params.get("pitch"));
+  if (pp >= 4 && pp <= 40) PITCH = pp;
+}
+var waveAmp = 1;
+if (params.get("wave") !== null) {
+  var wp = parseFloat(params.get("wave"));
+  if (isFinite(wp)) waveAmp = Math.max(0, Math.min(2, wp));
+}
+var showGhost = params.get("ghost") !== "0";
+
+// 8x8 Bayer threshold matrix, values 0..63.
+var BAYER = [
+  [0, 32, 8, 40, 2, 34, 10, 42],
+  [48, 16, 56, 24, 50, 18, 58, 26],
+  [12, 44, 4, 36, 14, 46, 6, 38],
+  [60, 28, 52, 20, 62, 30, 54, 22],
+  [3, 35, 11, 43, 1, 33, 9, 41],
+  [51, 19, 59, 27, 49, 17, 57, 25],
+  [15, 47, 7, 39, 13, 45, 5, 37],
+  [63, 31, 55, 23, 61, 29, 53, 21]
+];
+
+function qStar(c1, c2) { return (c2 - c1 + c1 * c2) / (2 * c1 * c2); }
+function areas(c1, c2, q) {
+  return {
+    vw: c1 * (1 - c2 * (1 - q)),
+    vf: c2 * (1 - c1 * q),
+    open: (1 - c1) * (1 - c2)
+  };
+}
+// Wave offset in q units. v is y in min-dimension units, so the river
+// bends at the same scale on phone, desktop, and square.
+function wave(v) {
+  return waveAmp * (0.048 * Math.sin(6.283185307 * 1.12 * v + 0.9) +
+                    0.020 * Math.sin(6.283185307 * 2.63 * v + 2.4));
+}
+function localQ(u, v) { return Q0 + QSPAN * u + wave(v) + shift; }
+
+function rgb(c) { return "rgb(" + c[0] + "," + c[1] + "," + c[2] + ")"; }
+function shade(c, t) {
+  return "rgb(" + Math.round(c[0] * t) + "," + Math.round(c[1] * t) +
+         "," + Math.round(c[2] * t) + ")";
+}
+// Deterministic per-thread dye variation, cosmetic only; the ledger
+// counts areas, not shades.
+function threadShade(k, salt, lo, span) {
+  var x = Math.sin(k * 12.9898 + salt * 78.233) * 43758.5453;
+  return lo + span * (x - Math.floor(x));
+}
+
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d");
+
+function contour(qTarget, W, H, mn) {
+  // u where localQ(u, v) = qTarget, sampled down the frame.
+  var pts = [];
+  var steps = Math.max(24, Math.round(H / 6));
+  for (var s = 0; s <= steps; s++) {
+    var y = (s / steps) * H;
+    var u = (qTarget - Q0 - wave(y / mn) - shift) / QSPAN;
+    pts.push([u * W, y]);
+  }
+  return pts;
+}
+function strokeContour(pts, W, style, width, alpha, dash) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = style;
+  ctx.lineWidth = width;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  if (dash && ctx.setLineDash) ctx.setLineDash(dash);
+  ctx.beginPath();
+  var started = false;
+  for (var k = 0; k < pts.length; k++) {
+    var x = pts[k][0], y = pts[k][1];
+    if (x < -30 || x > W + 30) { started = false; continue; }
+    if (!started) { ctx.moveTo(x, y); started = true; }
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function draw() {
+  var W = window.innerWidth || 720;
+  var H = window.innerHeight || 720;
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  if (statsMode) { drawStats(W, H); return; }
+
+  var mn = Math.min(W, H);
+  var c1 = STOPS[stateIndex][0], c2 = STOPS[stateIndex][1];
+  var cols = Math.ceil(W / PITCH), rows = Math.ceil(H / PITCH);
+  var ww = c1 * PITCH, wh = c2 * PITCH;   // warp strip width, weft height
+  var wx = (PITCH - ww) / 2, wy = (PITCH - wh) / 2;
+
+  ctx.fillStyle = rgb(GROUND);
+  ctx.fillRect(0, 0, W, H);
+
+  var warpCols = [], weftCols = [];
+  for (var i = 0; i < cols; i++) warpCols.push(shade(WARP, threadShade(i, 1, 0.92, 0.16)));
+  for (var j = 0; j < rows; j++) weftCols.push(shade(WEFT, threadShade(j, 2, 0.95, 0.08)));
+
+  for (var jj = 0; jj < rows; jj++) {
+    var y0 = jj * PITCH;
+    var v = (y0 + PITCH / 2) / mn;
+    for (var ii = 0; ii < cols; ii++) {
+      var x0 = ii * PITCH;
+      var u = (x0 + PITCH / 2) / W;
+      var q = localQ(u, v);
+      var warpOver = (BAYER[jj % 8][ii % 8] + 0.5) / 64 < q;
+      // Warp-only parts: above and below the weft strip.
+      ctx.fillStyle = warpCols[ii];
+      ctx.fillRect(x0 + wx, y0, ww, wy);
+      ctx.fillRect(x0 + wx, y0 + wy + wh, ww, PITCH - wy - wh);
+      // Weft-only parts: left and right of the warp strip.
+      ctx.fillStyle = weftCols[jj];
+      ctx.fillRect(x0, y0 + wy, wx, wh);
+      ctx.fillRect(x0 + wx + ww, y0 + wy, PITCH - wx - ww, wh);
+      // Overlap, owned by the draft.
+      ctx.fillStyle = warpOver ? warpCols[ii] : weftCols[jj];
+      ctx.fillRect(x0 + wx, y0 + wy, ww, wh);
+    }
+  }
+
+  // Ghost contour at q = 0.5 first, rust balance contour on top. At
+  // square cover the two coincide and only rust shows.
+  if (showGhost) {
+    strokeContour(contour(0.5, W, H, mn), W, rgb(GHOST), 2, 0.55, [7, 6]);
+  }
+  strokeContour(contour(qStar(c1, c2), W, H, mn), W, rgb(RUST), 3.5, 0.95, null);
+
+  if (!bare) {
+    ctx.save();
+    ctx.font = "600 10px -apple-system, 'Helvetica Neue', Arial, sans-serif";
+    ctx.textBaseline = "alphabetic";
+    var label = "983 · FINDING BALANCE";
+    var hint = "  ·  TAP FOR COVER, DRAG TO SEARCH";
+    var showHint = W >= 700 &&
+      14 + spacedWidth(label, 1.8) + spacedWidth(hint, 1.8) < W - 14;
+    // Difference blend fragments over the weave at this pitch (checked
+    // in render), so the label sits on a small dark backing, sized to
+    // the label only.
+    var lineW = spacedWidth(label, 1.8) + (showHint ? spacedWidth(hint, 1.8) : 0);
+    ctx.globalAlpha = 0.82;
+    ctx.fillStyle = rgb(GROUND);
+    ctx.fillRect(8, H - 26, lineW + 12, 18);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = rgb(WEFT);
+    drawSpaced(label, 14, H - 14, 1.8);
+    if (showHint) {
+      ctx.globalAlpha = 0.75;
+      drawSpaced(hint, 14 + spacedWidth(label, 1.8), H - 14, 1.8);
+    }
+    ctx.restore();
+  }
+}
+function spacedWidth(text, spacing) {
+  var w = 0;
+  for (var k = 0; k < text.length; k++) w += ctx.measureText(text[k]).width + spacing;
+  return w;
+}
+function drawSpaced(text, x, y, spacing) {
+  for (var k = 0; k < text.length; k++) {
+    ctx.fillText(text[k], x, y);
+    x += ctx.measureText(text[k]).width + spacing;
+  }
+}
+
+// Own ledger. Test grid: 256x256 crossing cells (32 Bayer tiles each
+// way). For each cover stop, sweep nominal q from 0 to 1 in steps of
+// 0.001; at each q count Dbar, the fraction of test cells the piece's
+// own Bayer assignment drafts warp-over, then apply the strip partition
+// with Dbar in place of q to get counted Vw, Vf, open. The measured
+// balance point is where counted Vw - Vf changes sign, linearly
+// interpolated inside the bracketing step.
+function ledger() {
+  var G = 256, STEP = 0.001;
+  var thresholds = [];
+  for (var j = 0; j < G; j++)
+    for (var i = 0; i < G; i++)
+      thresholds.push((BAYER[j % 8][i % 8] + 0.5) / 64);
+  thresholds.sort(function (a, b) { return a - b; });
+  function dbar(q) {
+    var lo = 0, hi = thresholds.length;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if (thresholds[mid] < q) lo = mid + 1; else hi = mid;
+    }
+    return lo / thresholds.length;
+  }
+  function counted(c1, c2, q) {
+    var d = dbar(q);
+    return {
+      dbar: d,
+      vw: c1 * (1 - c2) + d * c1 * c2,
+      vf: (1 - c1) * c2 + (1 - d) * c1 * c2,
+      open: (1 - c1) * (1 - c2)
+    };
+  }
+  var stops = [];
+  var failure = false;
+  for (var s = 0; s < STOPS.length; s++) {
+    var c1 = STOPS[s][0], c2 = STOPS[s][1];
+    var qs = qStar(c1, c2);
+    var prevQ = 0, prevD = counted(c1, c2, 0);
+    var prevDiff = prevD.vw - prevD.vf;
+    var measured = null, bracket = null;
+    for (var q = STEP; q <= 1.0001; q += STEP) {
+      var cur = counted(c1, c2, q);
+      var diff = cur.vw - cur.vf;
+      if (prevDiff < 0 && diff >= 0) {
+        measured = prevQ + (q - prevQ) * (-prevDiff) / (diff - prevDiff);
+        bracket = [prevQ, q];
+        break;
+      }
+      prevQ = q; prevDiff = diff;
+    }
+    var atStar = counted(c1, c2, qs);
+    var atHalf = counted(c1, c2, 0.5);
+    var predStar = areas(c1, c2, qs);
+    var predHalf = areas(c1, c2, 0.5);
+    var err = measured === null ? null : Math.abs(measured - qs);
+    var ok = err !== null && err <= 0.03;
+    if (!ok) failure = true;
+    stops.push({
+      cover: [c1, c2],
+      predictedQStar: qs,
+      measuredSignChange: measured,
+      signChangeBracket: bracket,
+      error: err,
+      within003: ok,
+      atQStar: { nominalQ: qs, dbar: atStar.dbar,
+                 countedVw: atStar.vw, countedVf: atStar.vf,
+                 countedOpen: atStar.open,
+                 predictedVw: predStar.vw, predictedVf: predStar.vf },
+      atHalf: { nominalQ: 0.5, dbar: atHalf.dbar,
+                countedVw: atHalf.vw, countedVf: atHalf.vf,
+                countedOpen: atHalf.open,
+                predictedVw: predHalf.vw, predictedVf: predHalf.vf }
+    });
+  }
+  var square = stops[2];
+  var squareOk = Math.abs(square.measuredSignChange - 0.5) <= 0.03 &&
+                 Math.abs(square.atHalf.countedVw - square.atHalf.countedVf) < 0.0005;
+  if (!squareOk) failure = true;
+  return {
+    piece: "Finding Balance",
+    model: "strip model, derived (F-LCK5); balance functional q* = " +
+           "(c2-c1+c1*c2)/(2*c1*c2), derived (F-LCK6)",
+    testGrid: G + "x" + G + " crossing cells, Bayer 8x8 assignment, " +
+              "nominal q swept 0..1 step " + STEP,
+    stops: stops,
+    squareStop: { measuredSignChange: square.measuredSignChange,
+                  countedVwAtHalf: square.atHalf.countedVw,
+                  countedVfAtHalf: square.atHalf.countedVf,
+                  balancesAtHalfWithinRounding: squareOk },
+    failureFlag: failure
+  };
+}
+
+function drawStats(W, H) {
+  ctx.fillStyle = "#f7f2e7";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#222222";
+  var L = ledger();
+  if (typeof console !== "undefined" && console.log) {
+    console.log(JSON.stringify(L, null, 2));
+  }
+  function f(x) { return x === null ? "none" : x.toFixed(4); }
+  var lines = [
+    "FINDING BALANCE  own ledger",
+    "strip model derived (F-LCK5); q* functional derived (F-LCK6)",
+    "test grid 256x256 cells, Bayer assignment, q swept step 0.001",
+    ""
+  ];
+  L.stops.forEach(function (st) {
+    lines.push(
+      "cover " + st.cover[0].toFixed(1) + "/" + st.cover[1].toFixed(1) +
+      "  q* " + f(st.predictedQStar) +
+      "  measured " + f(st.measuredSignChange) +
+      "  err " + f(st.error) + " (limit 0.03)");
+    lines.push(
+      "  at q*: Dbar " + f(st.atQStar.dbar) +
+      "  Vw " + f(st.atQStar.countedVw) + " Vf " + f(st.atQStar.countedVf) +
+      " open " + f(st.atQStar.countedOpen));
+    lines.push(
+      "  at 0.5: Dbar " + f(st.atHalf.dbar) +
+      "  Vw " + f(st.atHalf.countedVw) + " Vf " + f(st.atHalf.countedVf) +
+      " open " + f(st.atHalf.countedOpen));
+  });
+  lines.push("square balances at 0.5 within rounding: " +
+             L.squareStop.balancesAtHalfWithinRounding);
+  lines.push("failureFlag " + L.failureFlag);
+  var fs = Math.max(11, Math.min(15, W / 52));
+  ctx.font = fs + "px ui-monospace, Menlo, Consolas, monospace";
+  ctx.textBaseline = "top";
+  lines.forEach(function (line, idx) { ctx.fillText(line, 18, 18 + idx * fs * 1.55); });
+}
+
+// Interaction on the art only. Tap cycles the cover stops. A sideways
+// drag shifts the q sweep, searching for balance by hand.
+var downX = null, startShift = 0, dragged = false;
+if (canvas.addEventListener) {
+  canvas.addEventListener("pointerdown", function (e) {
+    downX = e.clientX; startShift = shift; dragged = false;
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (downX === null) return;
+    var dx = e.clientX - downX;
+    if (Math.abs(dx) > 6) dragged = true;
+    if (dragged) {
+      var s = startShift + dx / 620;
+      shift = s < -0.7 ? -0.7 : (s > 0.7 ? 0.7 : s);
+      draw();
+    }
+  });
+  canvas.addEventListener("pointerup", function () {
+    if (downX !== null && !dragged) {
+      stateIndex = (stateIndex + 1) % STOPS.length;
+      draw();
+    }
+    downX = null;
+  });
+  canvas.addEventListener("pointercancel", function () { downX = null; });
+}
+if (window.addEventListener) window.addEventListener("resize", draw);
+
+draw();
+</script>
+</body>
+</html>
