@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>what rain carves</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#171310}
+  canvas{display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function(){
+'use strict';
+// ---- params ----
+var qs = (typeof location!=='undefined' && location.search) ? location.search : '';
+function param(name, dflt){
+  var m = qs.match(new RegExp('[?&]'+name+'=([^&]+)'));
+  return m ? decodeURIComponent(m[1]) : dflt;
+}
+var seed = parseInt(param('seed','20261216'),10) >>> 0;
+var rain = parseFloat(param('rain','1')); if(!(rain>0)) rain = 1;
+var stillParam = param('still','0')==='1';
+var statsParam = param('stats','0')==='1';
+var reduced = false;
+try{ reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); }catch(e){}
+var still = stillParam || reduced;
+
+// ---- seeded RNG (mulberry32) ----
+function makeRng(s){
+  var a = s>>>0;
+  return function(){
+    a = (a + 0x6D2B79F5)>>>0;
+    var t = a;
+    t = Math.imul(t ^ (t>>>15), t | 1);
+    t ^= t + Math.imul(t ^ (t>>>7), t | 61);
+    return ((t ^ (t>>>14))>>>0)/4294967296;
+  };
+}
+// integer lattice hash -> [0,1)
+function hash2(ix, iy, s){
+  var h = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(s|0, 1442695041);
+  h = Math.imul(h ^ (h>>>13), 1274126177);
+  return ((h ^ (h>>>16))>>>0)/4294967296;
+}
+function vnoise(x, y, s){
+  var ix = Math.floor(x), iy = Math.floor(y);
+  var fx = x-ix, fy = y-iy;
+  var ux = fx*fx*(3-2*fx), uy = fy*fy*(3-2*fy);
+  var a = hash2(ix,iy,s), b = hash2(ix+1,iy,s), c = hash2(ix,iy+1,s), d = hash2(ix+1,iy+1,s);
+  return a + (b-a)*ux + (c-a)*uy + (a-b-c+d)*ux*uy;
+}
+function fbm(x, y, s, oct){
+  var v=0, amp=0.55, f=1, norm=0;
+  for(var i=0;i<oct;i++){ v += amp*vnoise(x*f, y*f, s+i*101); norm+=amp; amp*=0.55; f*=2.03; }
+  return v/norm;
+}
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function smooth(a,b,v){ var t=clamp((v-a)/(b-a),0,1); return t*t*(3-2*t); }
+function mix(a,b,t){ return a+(b-a)*t; }
+
+// ---- canvas ----
+var canvas = document.getElementById('c');
+var ctx = canvas.getContext('2d');
+var dpr = Math.min((window.devicePixelRatio||1), 3);
+var cssW=0, cssH=0, W=0, H=0;
+
+// ---- fields ----
+var GW=0, GH=0, NC=0;
+var hF, h0F, sedF, wetF, trafF;      // height, initial height, sediment, moisture, droplet traffic
+var cellRGB;                          // per-cell shaded colour, Float32 3*NC
+var ledger = null;
+var HSCALE = 55;                      // height units; normalised height = h/HSCALE
+
+var BRUSH = []; // 3x3 erosion/deposition brush, weights normalised
+(function(){
+  var raw=[[0,0,1.0],[1,0,0.55],[-1,0,0.55],[0,1,0.55],[0,-1,0.55],
+           [1,1,0.3],[1,-1,0.3],[-1,1,0.3],[-1,-1,0.3]];
+  var sum=0; for(var i=0;i<raw.length;i++) sum+=raw[i][2];
+  for(var j=0;j<raw.length;j++) BRUSH.push([raw[j][0],raw[j][1],raw[j][2]/sum]);
+})();
+
+function buildTerrain(){
+  var rng = makeRng(seed ^ 0x9e3779b9);
+  // seeded massifs: one dominant off-centre, one secondary; drainage tilt to a low corner
+  var peaks = [
+    {x:0.30+rng()*0.25, y:0.24+rng()*0.22, r:0.34+rng()*0.10, a:0.50},
+    {x:0.62+rng()*0.28, y:0.55+rng()*0.25, r:0.30+rng()*0.10, a:0.34},
+    {x:rng()*0.9+0.05,  y:rng()*0.9+0.05,  r:0.22+rng()*0.10, a:0.26}
+  ];
+  var tiltAng = rng()*Math.PI*2;
+  var tiltX = Math.cos(tiltAng), tiltY = Math.sin(tiltAng);
+  var aspect = GW/GH;
+  for(var y=0;y<GH;y++){
+    var v = y/(GH-1);
+    for(var x=0;x<GW;x++){
+      var u = x/(GW-1);
+      var px = u*aspect, py = v;
+      var base = fbm(px*4.2+7.3, py*4.2+2.9, seed, 5);
+      var ridgeN = fbm(px*3.0+13.7, py*3.0+5.1, seed^0x51ab, 4);
+      var ridge = 1-Math.abs(2*ridgeN-1); ridge = ridge*ridge;
+      var hh = 0.50*base + 0.40*ridge;
+      for(var p=0;p<peaks.length;p++){
+        var dx=(u-peaks[p].x)*aspect, dy=v-peaks[p].y;
+        var d2=(dx*dx+dy*dy)/(peaks[p].r*peaks[p].r);
+        hh += peaks[p].a*Math.exp(-d2*1.6);
+      }
+      // fall toward the edges and along the tilt so channels can leave the frame
+      var ex = Math.abs(u-0.5)*2, ey = Math.abs(v-0.5)*2;
+      var edge = Math.max(ex,ey);
+      hh -= 0.30*smooth(0.55,1.0,edge);
+      hh -= 0.16*((u-0.5)*tiltX + (v-0.5)*tiltY);
+      hh += 0.09*fbm(px*14+3.1, py*14+8.4, seed^0x77c1, 3);
+      var i = y*GW+x;
+      hF[i] = hh*HSCALE;
+      h0F[i] = hF[i];
+      sedF[i]=0; wetF[i]=0; trafF[i]=0;
+    }
+  }
+}
+
+// one droplet agent: falls, runs downhill with inertia, erodes fast/steep,
+// carries sediment, deposits where it slows, evaporates.
+var stats = null;
+function runDroplet(rng, sx, sy){
+  var x = sx, y = sy;
+  var dx=0, dy=0, speed=1, water=1, load=0;
+  var INERTIA=0.42, CAPF=0.024, MINCAP=0.0005, ERODE=0.22, DEPOSIT=0.45, EVAP=0.013, GRAV=7;
+  for(var step=0; step<150; step++){
+    var cx = Math.floor(x), cy = Math.floor(y);
+    if(cx<1||cy<1||cx>=GW-1||cy>=GH-1) break;
+    var x0=Math.floor(x), y0=Math.floor(y);
+    if(x0>GW-2)x0=GW-2; if(y0>GH-2)y0=GH-2;
+    var fx=x-x0, fy=y-y0; if(fx<0)fx=0; if(fx>1)fx=1; if(fy<0)fy=0; if(fy>1)fy=1;
+    var ii=y0*GW+x0;
+    var h00=hF[ii], h10=hF[ii+1], h01=hF[ii+GW], h11=hF[ii+GW+1];
+    var hOld=h00+(h10-h00)*fx+(h01-h00)*fy+(h00-h10-h01+h11)*fx*fy;
+    var gx=(h10-h00)*(1-fy)+(h11-h01)*fy;
+    var gy=(h01-h00)*(1-fx)+(h11-h10)*fx;
+    dx = dx*INERTIA - gx*(1-INERTIA);
+    dy = dy*INERTIA - gy*(1-INERTIA);
+    var len = Math.sqrt(dx*dx+dy*dy);
+    if(len<1e-6){
+      var a = rng()*Math.PI*2; dx=Math.cos(a); dy=Math.sin(a);
+    } else { dx/=len; dy/=len; }
+    x += dx; y += dy;
+    if(x<1||y<1||x>=GW-1||y>=GH-1) break;
+    var nx0=Math.floor(x), ny0=Math.floor(y);
+    if(nx0<0)nx0=0; if(ny0<0)ny0=0; if(nx0>GW-2)nx0=GW-2; if(ny0>GH-2)ny0=GH-2;
+    var nfx=x-nx0, nfy=y-ny0; if(nfx<0)nfx=0; if(nfx>1)nfx=1; if(nfy<0)nfy=0; if(nfy>1)nfy=1;
+    var ni=ny0*GW+nx0;
+    var hNew=hF[ni]+(hF[ni+1]-hF[ni])*nfx+(hF[ni+GW]-hF[ni])*nfy+(hF[ni]-hF[ni+1]-hF[ni+GW]+hF[ni+GW+1])*nfx*nfy;
+    var dh = hNew - hOld;
+    var ci = cy*GW+cx;
+    trafF[ci] += 1;
+    trafF[ci-1]+=0.30; trafF[ci+1]+=0.30; trafF[ci-GW]+=0.30; trafF[ci+GW]+=0.30;
+    wetF[ci] += water*0.5;
+    var capacity = Math.max(MINCAP, -dh*speed*water*CAPF);
+    if(load>capacity || dh>0){
+      var dep = (dh>0) ? Math.min(dh, load) : (load-capacity)*DEPOSIT;
+      if(dep>0){
+        load -= dep;
+        for(var b=0;b<BRUSH.length;b++){
+          var bi = (cy+BRUSH[b][1])*GW + (cx+BRUSH[b][0]);
+          var amt = dep*BRUSH[b][2];
+          hF[bi] += amt; sedF[bi] += amt;
+        }
+        stats.deposited += dep;
+      }
+    } else {
+      var ero = Math.min((capacity-load)*ERODE, -dh*0.9 + 0.002);
+      if(ero>0){
+        for(var b2=0;b2<BRUSH.length;b2++){
+          var bi2 = (cy+BRUSH[b2][1])*GW + (cx+BRUSH[b2][0]);
+          var amt2 = ero*BRUSH[b2][2];
+          hF[bi2] -= amt2;
+          sedF[bi2] = Math.max(0, sedF[bi2]-amt2*0.6); // remobilise loose sediment first
+        }
+        load += ero;
+        stats.eroded += ero;
+      }
+    }
+    speed = Math.sqrt(Math.max(0.04, speed*speed + Math.max(0,-dh)*GRAV));
+    if(speed>6) speed=6;
+    water *= (1-EVAP);
+    if(water<0.02) break;
+  }
+  // whatever it still carries settles where it died: fan / delta material
+  if(load>0){
+    var fx2 = clamp(Math.floor(x),1,GW-2), fy2 = clamp(Math.floor(y),1,GH-2);
+    for(var b3=0;b3<BRUSH.length;b3++){
+      var bi3 = (fy2+BRUSH[b3][1])*GW + (fx2+BRUSH[b3][0]);
+      var amt3 = load*BRUSH[b3][2];
+      hF[bi3] += amt3; sedF[bi3] += amt3;
+    }
+    stats.deposited += load;
+  }
+  stats.droplets++;
+}
+
+function develop(count, rng){
+  for(var i=0;i<count;i++){
+    runDroplet(rng, 1+rng()*(GW-2), 1+rng()*(GH-2));
+  }
+}
+
+// ---- shading: per-cell material colour ----
+function shadeCells(){
+  // light from upper-left, fairly low
+  var lx=-0.62, ly=-0.55, lz=0.56;
+  var ll=Math.sqrt(lx*lx+ly*ly+lz*lz); lx/=ll; ly/=ll; lz/=ll;
+  for(var y=0;y<GH;y++){
+    for(var x=0;x<GW;x++){
+      var i=y*GW+x;
+      var xm=x>0?i-1:i, xp=x<GW-1?i+1:i, ym=y>0?i-GW:i, yp=y<GH-1?i+GW:i;
+      var gx=(hF[xp]-hF[xm])/HSCALE;   // normalised slope per cell
+      var gy=(hF[yp]-hF[ym])/HSCALE;
+      var slope=Math.sqrt(gx*gx+gy*gy);
+      var hn=hF[i]/HSCALE;
+      // surface normal; relief exaggeration so channels catch light
+      var ex=38;
+      var nx=-gx*ex, ny=-gy*ex, nz=1;
+      var nl=Math.sqrt(nx*nx+ny*ny+nz*nz); nx/=nl; ny/=nl; nz/=nl;
+      var diff=Math.max(0, nx*lx+ny*ly+nz*lz);
+      var lap=(hF[xm]+hF[xp]+hF[ym]+hF[yp]-4*hF[i])/HSCALE; // concavity
+      var ao=clamp(1+lap*9.0, 0.50, 1.25);
+      var trafN=1-Math.exp(-trafF[i]/34);
+      var wetN=1-Math.exp(-wetF[i]/4.0);
+      var sedN=1-Math.exp(-sedF[i]/0.05);
+      var channel=smooth(0.48,0.85,trafN)*smooth(0.35,0.75,wetN);
+      // base rock ramp by height: wet umber -> rust/ochre -> pale bone
+      var t1=smooth(-0.05,0.55,hn), t2=smooth(0.70,1.40,hn);
+      var r=mix(mix(46,146,t1),176,t2);
+      var g=mix(mix(36,96,t1),148,t2);
+      var b=mix(mix(32,56,t1),112,t2);
+      // sedimentary strata: faint banding, stronger on steeper faces
+      var strata=0.5+0.5*Math.sin(hn*34 + vnoise(x*0.014,y*0.014,seed^0x33)*5.0);
+      var strataAmt=smooth(0.012,0.05,slope)*0.07;
+      var sm=1+(strata-0.5)*2*strataAmt;
+      r*=sm; g*=sm; b*=sm;
+      // steep faces: darker exposed rock
+      var steep=smooth(0.03,0.11,slope);
+      r=mix(r,66,steep*0.45); g=mix(g,52,steep*0.45); b=mix(b,46,steep*0.45);
+      // sediment fans / deltas: pale silt, only where it can rest (gentle slope)
+      var fan=sedN*(1-smooth(0.02,0.075,slope))*(1-smooth(0.75,1.05,hn)*0.72);
+      r=mix(r,236,fan*0.90); g=mix(g,210,fan*0.90); b=mix(b,158,fan*0.90);
+      // moisture darkens everything it touches (wet sheen base)
+      var wetDark=wetN*0.22*(1-channel);
+      r*=1-wetDark; g*=1-wetDark*0.92; b*=1-wetDark*0.78;
+      // channel water: deep teal in the carved network
+      var flow=0.45+0.55*smooth(0.002,0.02,slope);
+      var depth=0.55+0.65*trafN;
+      r=mix(r,mix(30,14,flow)/depth,channel*0.88); g=mix(g,mix(42,50,flow)/depth,channel*0.88); b=mix(b,mix(38,58,flow)/depth,channel*0.88);
+      // lighting
+      var blotch=0.94+vnoise(x*0.055,y*0.055,seed^0x2b9d)*0.12;
+      var light=(0.30+0.98*diff)*ao*blotch;
+      r*=light; g*=light; b*=light;
+      // wet specular sheen + water glint where the surface faces the light
+      var spec=Math.pow(diff,7)*(wetN*22+channel*90);
+      r+=spec*0.92; g+=spec*1.0; b+=spec*0.94;
+      var o=i*3;
+      cellRGB[o]=r; cellRGB[o+1]=g; cellRGB[o+2]=b;
+    }
+  }
+}
+
+var grainTile=null, grainTileSeed=0;
+function render(){
+  shadeCells();
+  if(!grainTile || grainTileSeed!==seed){
+    grainTile=new Float32Array(512*512); grainTileSeed=seed;
+    for(var ty=0;ty<512;ty++)for(var tx=0;tx<512;tx++) grainTile[ty*512+tx]=hash2(tx,ty,seed^0x6a17);
+  }
+  var colX0=new Int32Array(W), colFx=new Float32Array(W);
+  var sxPre=(GW-1)/Math.max(1,W-1);
+  for(var cx2=0;cx2<W;cx2++){ var gxx=cx2*sxPre; var xx0=Math.floor(gxx); if(xx0>GW-2)xx0=GW-2; colX0[cx2]=xx0; colFx[cx2]=gxx-xx0; }
+  var img = ctx.createImageData(W,H);
+  var data = img.data;
+  var syScale=(GH-1)/Math.max(1,H-1);
+  for(var py=0;py<H;py++){
+    var gy=py*syScale;
+    var y0=Math.floor(gy); if(y0>GH-2)y0=GH-2;
+    var fy=gy-y0;
+    var rowA=y0*GW, rowB=(y0+1)*GW;
+    var di=py*W*4;
+    var tileRow=(py&511)*512;
+    for(var px=0;px<W;px++){
+      var x0=colX0[px];
+      var fx=colFx[px];
+      var i00=(rowA+x0)*3, i10=i00+3, i01=(rowB+x0)*3, i11=i01+3;
+      var w00=(1-fx)*(1-fy), w10=fx*(1-fy), w01=(1-fx)*fy, w11=fx*fy;
+      var r=cellRGB[i00]*w00+cellRGB[i10]*w10+cellRGB[i01]*w01+cellRGB[i11]*w11;
+      var g=cellRGB[i00+1]*w00+cellRGB[i10+1]*w10+cellRGB[i01+1]*w01+cellRGB[i11+1]*w11;
+      var b=cellRGB[i00+2]*w00+cellRGB[i10+2]*w10+cellRGB[i01+2]*w01+cellRGB[i11+2]*w11;
+      // rock grain: fine hash + a coarser blotch, fixed in space (deterministic stills)
+      var gr=grainTile[tileRow+(px&511)];
+      var gm=0.93+gr*0.11;
+      r*=gm; g*=gm; b*=gm;
+      // sparse cream sparkle on the wettest cells (interpolated traffic proxy via blue dominance)
+      if(b>g && gr>0.986){ var sp=(gr-0.986)*2600; r+=sp; g+=sp; b+=sp*0.92; }
+      // gentle vignette to hold the frame
+      var vx=px/W-0.5, vy=py/H-0.5;
+      var vg=1-0.20*(vx*vx+vy*vy)*2.2;
+      data[di]=clamp(r*vg,0,255); data[di+1]=clamp(g*vg,0,255); data[di+2]=clamp(b*vg,0,255); data[di+3]=255;
+      di+=4;
+    }
+  }
+  ctx.putImageData(img,0,0);
+  drawLabel();
+}
+
+function drawLabel(){
+  var px=Math.max(10, Math.round(11*dpr));
+  ctx.save();
+  ctx.globalCompositeOperation='difference';
+  ctx.fillStyle='rgba(235,235,235,0.92)';
+  ctx.font=px+'px -apple-system, "Helvetica Neue", Arial, sans-serif';
+  ctx.textBaseline='alphabetic';
+  ctx.fillText('what rain carves', Math.round(14*dpr), H-Math.round(14*dpr));
+  ctx.restore();
+}
+
+function computeLedger(){
+  var chan=0, sedCov=0, dhSum=0, bad=0;
+  for(var i=0;i<NC;i++){
+    if(trafF[i]>26) chan++;
+    if(sedF[i]>0.03) sedCov++;
+    dhSum += hF[i]-h0F[i];
+    if(!isFinite(hF[i])) bad++;
+  }
+  var chanPct=100*chan/NC, sedPct=100*sedCov/NC;
+  ledger={
+    seed:seed, rain:rain, grid:[GW,GH],
+    dropletsRun:stats.droplets,
+    erodedTotal:+stats.eroded.toFixed(2),
+    depositedTotal:+stats.deposited.toFixed(2),
+    channelCellsPct:+chanPct.toFixed(2),
+    sedimentCoverPct:+sedPct.toFixed(2),
+    meanHeightChange:+(dhSum/NC).toFixed(4),
+    failureFlag:(bad>0 || chanPct<0.8 || chanPct>45 || sedPct<1)
+  };
+  if(typeof window!=='undefined'){
+    window.__ledger=ledger;
+    if(statsParam){ window.__stats=ledger; try{console.log('[what-rain-carves]',JSON.stringify(ledger));}catch(e){} }
+  }
+  return ledger;
+}
+
+// ---- setup / resize ----
+var liveRng=null, frame=0, rafId=0, burst=null;
+function setup(newSeed){
+  if(typeof newSeed==='number') seed=newSeed>>>0;
+  cssW=window.innerWidth||720; cssH=window.innerHeight||720;
+  W=Math.max(2,Math.round(cssW*dpr)); H=Math.max(2,Math.round(cssH*dpr));
+  canvas.width=W; canvas.height=H;
+  canvas.style.width=cssW+'px'; canvas.style.height=cssH+'px';
+  var shortSide=Math.min(cssW,cssH), longSide=Math.max(cssW,cssH);
+  var gShort=288;
+  var gLong=Math.min(640, Math.round(gShort*longSide/Math.max(1,shortSide)));
+  if(cssW>=cssH){ GW=gLong; GH=gShort; } else { GW=gShort; GH=gLong; }
+  NC=GW*GH;
+  hF=new Float32Array(NC); h0F=new Float32Array(NC);
+  sedF=new Float32Array(NC); wetF=new Float32Array(NC); trafF=new Float32Array(NC);
+  cellRGB=new Float32Array(NC*3);
+  stats={droplets:0, eroded:0, deposited:0};
+  buildTerrain();
+  var rng=makeRng(seed^0x1234abcd);
+  var count=Math.round(Math.min(42000, NC*0.30)*rain);
+  liveRng=makeRng((seed^0x5eed1234)>>>0);
+  if(still || typeof setTimeout!=='function'){
+    develop(count, rng);            // deterministic developed frame for stills
+    render(); computeLedger();
+  } else {
+    // first paint early with a half-developed hillside, rest of the rain follows
+    var first=Math.round(count*0.55);
+    develop(first, rng);
+    render(); computeLedger();
+    var mySeed=seed;
+    setTimeout(function(){
+      if(seed!==mySeed) return;     // reseeded meanwhile
+      develop(count-first, rng);
+      render(); computeLedger();
+    },30);
+  }
+}
+
+// ---- live rain: droplets keep falling, terrain re-renders as residue builds ----
+function liveStep(){
+  var n=Math.round(26*rain);
+  for(var i=0;i<n;i++) runDroplet(liveRng, 1+liveRng()*(GW-2), 1+liveRng()*(GH-2));
+  if(burst){
+    for(var j=0;j<90;j++){
+      var bx=burst.x+(liveRng()-0.5)*GW*0.07;
+      var by=burst.y+(liveRng()-0.5)*GH*0.07;
+      runDroplet(liveRng, clamp(bx,1,GW-2), clamp(by,1,GH-2));
+    }
+  }
+  // moisture slowly dries between rains so sheen breathes
+  if(frame%6===0){ for(var k=0;k<NC;k++) wetF[k]*=0.985; }
+  frame++;
+  if(frame%5===0){ render(); computeLedger(); }
+  rafId=requestAnimationFrame(liveStep);
+}
+
+// ---- interaction: drag = rain burst, tap = reseed a new hill ----
+var pDown=null;
+function toGrid(e){
+  var r=(canvas.getBoundingClientRect)?canvas.getBoundingClientRect():{left:0,top:0,width:cssW,height:cssH};
+  var cx=(e.clientX!==undefined?e.clientX:0)-r.left;
+  var cy=(e.clientY!==undefined?e.clientY:0)-r.top;
+  return {x:clamp(cx/Math.max(1,r.width),0,1)*(GW-1), y:clamp(cy/Math.max(1,r.height),0,1)*(GH-1)};
+}
+if(canvas.addEventListener){
+  canvas.addEventListener('pointerdown',function(e){
+    pDown={t:Date.now(), x:e.clientX, y:e.clientY, moved:false};
+    burst=toGrid(e);
+  });
+  canvas.addEventListener('pointermove',function(e){
+    if(!pDown) return;
+    if(Math.abs(e.clientX-pDown.x)+Math.abs(e.clientY-pDown.y)>8) pDown.moved=true;
+    if(pDown.moved) burst=toGrid(e);
+  });
+  function endPointer(e){
+    if(pDown && !pDown.moved && Date.now()-pDown.t<350){
+      setup((seed*1664525+1013904223)>>>0); // tap: a new hill, new rain history
+    }
+    pDown=null; burst=null;
+  }
+  canvas.addEventListener('pointerup',endPointer);
+  canvas.addEventListener('pointercancel',function(){ pDown=null; burst=null; });
+}
+var resizeTimer=0;
+if(window.addEventListener){
+  window.addEventListener('resize',function(){
+    if(still) return;
+    clearTimeout(resizeTimer);
+    resizeTimer=setTimeout(function(){ setup(); },180);
+  });
+}
+
+setup();
+if(!still && typeof requestAnimationFrame==='function'){
+  rafId=requestAnimationFrame(liveStep);
+}
+})();
+</script>
+</body>
+</html>
