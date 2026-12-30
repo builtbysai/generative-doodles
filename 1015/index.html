@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>the street behind the stone</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#171126}
+  canvas{display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function(){
+'use strict';
+// CAL66 - the street behind the stone. A discrete-vortex wake:
+// flow meets a stone, separates, and sheds alternating point
+// vortices from its shoulders (a Karman vortex street). Every
+// mark is a tracer segment coloured by the stream layer it
+// entered in - warm above, cool below, pale at the centreline -
+// advected by uniform flow + potential flow round the stone +
+// a wake velocity deficit + the shed vortices themselves.
+// The vortices roll the two dye families into spirals that
+// march downstream. Entry layers are irregular in width and
+// meander as they feed, and each tracer mark varies in length,
+// width and alpha with its own hash and local speed/shear.
+// After ~15 s the stone begins vortex-
+// induced oscillation across the flow (lock-in), the wake
+// widens and meanders, and the mixed zone takes over the
+// downstream half. Dragging moves the stone across the flow;
+// tapping injects a vortex pair. Deterministic seed; the
+// first painted frame is the developed 6 s state.
+var qs=(typeof location!=='undefined'&&location.search)?location.search:'';
+function param(n,d){var m=qs.match(new RegExp('[?&]'+n+'=([^&]+)'));return m?decodeURIComponent(m[1]):d;}
+var seed=parseInt(param('seed','666666'),10)>>>0;
+var stepsParam=parseInt(param('steps','0'),10);
+var still=param('still','0')==='1';
+var statsParam=param('stats','0')==='1';
+var variant=parseInt(param('v','1'),10);
+var TICK=20,DEV=6;
+var canvas=document.getElementById('c');
+var ctx=canvas.getContext('2d');
+var dpr=Math.min(2.625,(typeof window!=='undefined'&&window.devicePixelRatio)||1);
+var cssW=720,cssH=720,unit=720;
+var rngState=seed;
+function rnd(){rngState|=0;rngState=rngState+0x6D2B79F5|0;var t=Math.imul(rngState^rngState>>>15,1|rngState);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}
+function clamp(v,a,b){return v<a?a:(v>b?b:v);}
+var reduced=false;
+try{reduced=!!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);}catch(e){}
+
+// dye by entry layer: warm family, pale centreline, cool family.
+// Refine round: band widths are deliberately irregular (massive
+// bands against thin seams, seed-hashed) and saturation is uneven
+// (deep muted masses, vivid/pale seams) so the entry layers do not
+// read as equal rainbow strata.
+function hash01(n){
+  var x=(seed^Math.imul(n+1,0x9E3779B9))>>>0;
+  x=Math.imul(x^(x>>>15),0x85EBCA6B);x^=x>>>13;
+  return (x>>>0)/4294967296;
+}
+var BANDDEF=[[0.205,'#7e2a20'],[0.035,'#d99a2b'],[0.165,'#b96a28'],
+             [0.065,'#c8a468'],[0.040,'#efe0b8'],[0.065,'#7d9b78'],
+             [0.175,'#1e6b64'],[0.035,'#93c2ae'],[0.215,'#2b3a5f']];
+function hexRgb(h){var n=parseInt(h.slice(1),16);return [(n>>16)&255,(n>>8)&255,n&255];}
+var NBAND=BANDDEF.length,bandCols=[],bandLUT=[];
+(function(){
+  var widths=[],sum=0,i;
+  for(i=0;i<NBAND;i++){widths.push(BANDDEF[i][0]*(0.92+0.16*hash01(i)));sum+=widths[i];}
+  var edge=0,edges=[];
+  for(i=0;i<NBAND;i++){edge+=widths[i]/sum;edges.push(edge);}
+  for(i=0;i<256;i++){
+    var v=(i+0.5)/256,b=0;
+    while(b<NBAND-1&&v>edges[b])b++;
+    bandLUT.push(b);
+  }
+  var mult=[0.66,0.82,0.95,1.08,1.18];
+  for(var bi=0;bi<NBAND;bi++){
+    var c=hexRgb(BANDDEF[bi][1]),row=[];
+    for(var sh=0;sh<mult.length;sh++){
+      var m=mult[sh];
+      row.push('rgb('+Math.min(255,Math.round(c[0]*m))+','+Math.min(255,Math.round(c[1]*m))+','+Math.min(255,Math.round(c[2]*m))+')');
+    }
+    row.push('rgb('+Math.round(c[0]*0.40)+','+Math.round(c[1]*0.40)+','+Math.round(c[2]*0.46)+')');
+    bandCols.push(row);
+  }
+})();
+
+// flow state, in flow coords: u along flow 0..L, v across 0..1
+var L=1,portrait=false,isPhone=false;
+var U=0.26,R=0.155,cx=0.4,cyBase=0.5,cyDrag=0;
+var GAMMA=0.078,SHED_T=1.25,CORE=0.072; // set per frame shape in build()
+var particles=[],vortices=[],tickNow=0,shedSide=1,nextShed=0.7,buildMs=0;
+function oscAmp(t){return variant===2?0:0.042*clamp((t-14)/34,0,1);}
+function stoneCy(t){return cyBase+cyDrag+oscAmp(t)*Math.sin(2*Math.PI*t/7.0-1.2);}
+function velocity(u,v,t,out){
+  var cy=stoneCy(t),dx=u-cx,dy=v-cy,r2=dx*dx+dy*dy;
+  var vu=U,vv=0;
+  if(r2>R*R*0.64){
+    var f=U*R*R/(r2*r2);
+    vu+=f*(dy*dy-dx*dx);vv+=-2*f*dx*dy;
+  }
+  if(dx>0){ // wake deficit, widening downstream
+    var w=R*1.05+0.10*dx;
+    vu-=U*0.42*Math.exp(-(dy*dy)/(w*w))*Math.exp(-dx/1.35);
+  }
+  for(var i=0;i<vortices.length;i++){
+    var vo=vortices[i],ex=u-vo.u,ey=v-vo.v;
+    var d2raw=ex*ex+ey*ey;if(d2raw>0.55)continue;var d2=d2raw+CORE*CORE;
+    var g=vo.g/(2*Math.PI*d2);
+    vu+=-g*ey;vv+=g*ex;
+  }
+  out[0]=vu;out[1]=vv;
+}
+var _v1=[0,0],_v2=[0,0];
+// Entry layers meander: the dye injector wanders across the flow
+// as it feeds, so a tracer's origin layer is its entry position
+// minus the injector offset at its (retarded) entry time. Upstream
+// band boundaries therefore undulate at large scale instead of
+// running as straight strata; the offset is phase-shifted across
+// the flow so neighbouring bands do not wave in lockstep.
+var MEANDER_PH=hash01(101)*6.2831853;
+function dyeOrigin(u,v,t){
+  var tau=t-(u+0.04)/U;
+  var d=0.052*Math.sin(1.85*tau+MEANDER_PH+1.5*(v-0.5))
+       +0.016*Math.sin(3.6*tau+1.7-2.3*(v-0.5));
+  return clamp(v-d,0,1);
+}
+function spawn(p,atInflow){
+  p.u=atInflow?-0.04-rnd()*0.05:rnd()*L;
+  p.v=rnd();p.origin=dyeOrigin(p.u,p.v,tickNow/TICK);
+  p.shade=(rnd()*5)|0;p.m1=rnd();p.m2=rnd();p.age=0;p.life=17+rnd()*11;
+}
+function build(){
+  rngState=seed;particles=[];vortices=[];tickNow=0;shedSide=1;nextShed=0.7;cyDrag=0;
+  // Composition by frame shape: in a square frame the stone sits
+  // smaller and further upstream so at least two wake roll-ups fit
+  // before the downstream edge; wider/taller frames keep a larger
+  // stone with the wake room their aspect already gives.
+  var gScale=variant===2?0.51:1;
+  if(portrait){R=0.150;cx=Math.max(0.44,L*0.22);GAMMA=0.078*gScale;CORE=0.072;SHED_T=1.25;}
+  else if(L<1.28){ // tighter, faster shedding so two roll-ups fit the frame
+    R=0.132;cx=0.190;GAMMA=0.098*gScale;CORE=0.060;SHED_T=1.0;
+  }
+  else{R=0.144;cx=L*0.21;GAMMA=0.078*gScale;CORE=0.072;SHED_T=1.25;}
+  var spacing=clamp(15/unit,0.016,0.024);
+  var nu=Math.ceil((L+0.1)/spacing),nv=Math.ceil(1/spacing);
+  for(var i=0;i<nu;i++)for(var j=0;j<nv;j++){
+    var p={u:0,v:0,origin:0,shade:0,age:0,m1:0,m2:0};
+    p.u=-0.05+(i+0.5)*spacing+(rnd()-0.5)*spacing*0.9;
+    p.v=(j+0.5)*spacing+(rnd()-0.5)*spacing*0.9;
+    p.origin=dyeOrigin(p.u,p.v,0);p.shade=(rnd()*5)|0;
+    p.m1=rnd();p.m2=rnd();p.age=rnd()*16;p.life=17+rnd()*11;
+    particles.push(p);
+  }
+}
+function simTick(){
+  tickNow++;var t=tickNow/TICK,dt=1/TICK;
+  if(t>=nextShed){
+    nextShed+=SHED_T;
+    var cy=stoneCy(t);
+    vortices.push({u:cx+R*0.9,v:cy+shedSide*R*0.8,g:shedSide*GAMMA*(0.75+0.25*clamp(t/12,0,1)),age:0});
+    shedSide=-shedSide;
+  }
+  var cy=stoneCy(t);
+  for(var i=vortices.length-1;i>=0;i--){
+    var vo=vortices[i];
+    velocity(vo.u,vo.v,t,_v1);
+    vo.u+=_v1[0]*dt;vo.v+=_v1[1]*dt;
+    vo.g*=Math.exp(-dt/9);vo.age+=dt;
+    if(vo.u>L+0.25||vo.v<-0.35||vo.v>1.35||vo.age>11)vortices.splice(i,1);
+  }
+  for(var k=0;k<particles.length;k++){
+    var p=particles[k];
+    velocity(p.u,p.v,t,_v1);
+    var mu=p.u+_v1[0]*dt*0.5,mv=p.v+_v1[1]*dt*0.5;
+    velocity(mu,mv,t,_v2);
+    p.u+=_v2[0]*dt;p.v+=_v2[1]*dt;p.age+=dt;
+    var dx=p.u-cx,dy=p.v-cy;
+    if(dx*dx+dy*dy<R*R){ // slide round the stone
+      var d=Math.sqrt(dx*dx+dy*dy)||0.001;
+      p.u=cx+dx/d*R*1.01;p.v=cy+dy/d*R*1.01;
+    }
+    if(p.u>L+0.06||p.v<-0.07||p.v>1.07||p.u<-0.12)spawn(p,true);
+    else if(p.age>p.life)spawn(p,false);
+  }
+}
+function simulateTo(n){
+  var t0=(typeof performance!=='undefined'&&performance.now)?performance.now():0;
+  while(tickNow<n)simTick();
+  buildMs=Math.round(((typeof performance!=='undefined'&&performance.now)?performance.now():0)-t0);
+}
+function toScreen(u,v,out){
+  if(portrait){out[0]=v*cssW;out[1]=u*unit;}
+  else{out[0]=u*unit;out[1]=v*cssH;}
+}
+var _a=[0,0],_b=[0,0];
+function draw(){
+  var t=tickNow/TICK;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.fillStyle='#171126';ctx.fillRect(0,0,cssW,cssH);
+  ctx.lineCap='round';
+  for(var pass=0;pass<2;pass++){
+    var baseW=Math.max(2.4,unit*(pass===0?0.034:0.0185));
+    for(var k=0;k<particles.length;k++){
+      var p=particles[k];
+      velocity(p.u,p.v,t,_v1);
+      // Mark variety: each tracer carries its own length/width/
+      // alpha hash, stretched and thinned by local speed and
+      // fattened/shortened in the slow wake, so the texture is
+      // not uniform pills. Cross-flow speed stands in for shear.
+      var spd=Math.hypot(_v1[0],_v1[1]);
+      var speedF=clamp(spd/U,0.15,1.7);
+      var shear=clamp(Math.abs(_v1[1])*2.4+Math.abs(spd-U)*1.2,0,1);
+      var span=(0.075+0.145*p.m1)*(0.55+0.45*speedF)*(1-0.22*shear);
+      var bx=_v1[0]*span,by=_v1[1]*span,bl=Math.hypot(bx,by);
+      var minL=0.011+0.017*p.m1;
+      if(bl<minL&&bl>0.0001){bx*=minL/bl;by*=minL/bl;}
+      toScreen(p.u,p.v,_a);
+      toScreen(p.u-bx,p.v-by,_b);
+      var widthF=(0.72+0.62*p.m2)*(1.20-0.30*clamp(speedF,0,1.5)/1.5);
+      if(pass===0)widthF=Math.max(0.88,widthF);
+      ctx.lineWidth=baseW*widthF;
+      ctx.globalAlpha=pass===0?(0.88+0.12*p.m2):clamp(0.60+0.40*p.m2+0.18*shear,0.5,1);
+      var band=bandLUT[clamp((p.origin*255)|0,0,255)];
+      ctx.strokeStyle=bandCols[band][pass===0?5:p.shade];
+      ctx.beginPath();ctx.moveTo(_b[0],_b[1]);ctx.lineTo(_a[0],_a[1]);ctx.stroke();
+    }
+  }
+  ctx.globalAlpha=1;
+  // the stone
+  var cy=stoneCy(t);
+  toScreen(cx,cy,_a);
+  var rp=R*unit;
+  ctx.beginPath();ctx.arc(_a[0],_a[1],rp,0,Math.PI*2);
+  ctx.fillStyle='#0c0a13';ctx.fill();
+  ctx.lineWidth=Math.max(1.4,unit*0.004);
+  ctx.strokeStyle='rgba(244,227,178,0.85)';ctx.stroke();
+  ctx.fillStyle='rgba(190,175,150,0.35)';
+  for(var si=0;si<26;si++){
+    var sa=si*2.39996,sr=rp*0.88*Math.sqrt((si+0.5)/26);
+    ctx.beginPath();ctx.arc(_a[0]+Math.cos(sa)*sr,_a[1]+Math.sin(sa)*sr,Math.max(1,unit*0.0022),0,Math.PI*2);ctx.fill();
+  }
+  ctx.globalCompositeOperation='difference';
+  ctx.fillStyle='#ffffff';
+  ctx.font='700 '+Math.max(9,unit*0.0105)+'px system-ui,sans-serif';
+  ctx.textAlign='left';ctx.textBaseline='alphabetic';
+  ctx.fillText('№ 1 0 1 5  ·  T H E   S T R E E T   B E H I N D   T H E   S T O N E',
+    unit*0.028,cssH-unit*0.028);
+  ctx.globalCompositeOperation='source-over';
+  ledger();
+}
+function ledger(){
+  var gx=36,gy=36,occ={},filled=0,mixed=0,down=0;
+  for(var k=0;k<particles.length;k++){
+    var p=particles[k];
+    var ix=clamp(((p.u/L)*gx)|0,0,gx-1),iy=clamp((p.v*gy)|0,0,gy-1);
+    for(var dx2=-1;dx2<=1;dx2++){ // capsule spans ~2 cells along flow
+      var jx=ix+dx2;if(jx<0||jx>=gx)continue;
+      var key=jx*100+iy;
+      if(!occ[key]){occ[key]=1;filled++;}
+    }
+    if(p.u>cx+R){down++;if(Math.abs(p.origin-p.v)>0.16)mixed++;}
+  }
+  var cov=filled/(gx*gy);
+  var led={tick:tickNow,displaySec:Math.round(tickNow/TICK*10)/10,
+    particles:particles.length,vortices:vortices.length,
+    coverage:Math.round(cov*1000)/1000,
+    wakeMixed:down?Math.round(mixed/down*1000)/1000:0,
+    stoneCy:Math.round(stoneCy(tickNow/TICK)*1000)/1000,
+    oscAmp:Math.round(oscAmp(tickNow/TICK)*1000)/1000,
+    buildMs:buildMs,
+    failureFlag:(cov<0.82||particles.length<1500)};
+  if(typeof window!=='undefined')window.__ledger=led;
+  if(statsParam&&typeof console!=='undefined')console.log(JSON.stringify(led));
+}
+function setup(){
+  var vv=window.visualViewport;
+  cssW=Math.round(vv&&vv.width?vv.width:(window.innerWidth||720));
+  cssH=Math.round(vv&&vv.height?vv.height:(window.innerHeight||720));
+  unit=Math.min(cssW,cssH);
+  var scr=(typeof window!=='undefined'&&window.screen)?window.screen:null;
+  isPhone=scr?Math.min(scr.width||9999,scr.height||9999)<700:(cssH>cssW*1.15);
+  portrait=cssH>cssW*1.15;
+  L=portrait?cssH/unit:cssW/unit;
+  canvas.width=Math.round(cssW*dpr);canvas.height=Math.round(cssH*dpr);
+  canvas.style.width=cssW+'px';canvas.style.height=cssH+'px';
+  build();
+  simulateTo(stepsParam>0?stepsParam:DEV*TICK);
+  draw();
+}
+var downAt=null;
+function evFlow(e){
+  var x=e.clientX||0,y=e.clientY||0;
+  return portrait?{u:y/unit,v:x/cssW}:{u:x/unit,v:y/cssH};
+}
+if(canvas.addEventListener){
+  canvas.addEventListener('pointerdown',function(e){
+    downAt={x:e.clientX||0,y:e.clientY||0,t:Date.now()};
+  });
+  canvas.addEventListener('pointermove',function(e){
+    if(!downAt)return;
+    var f=evFlow(e);
+    if(Math.hypot((e.clientX||0)-downAt.x,(e.clientY||0)-downAt.y)>18)
+      cyDrag=clamp(f.v-0.5,-0.3,0.3);
+  });
+  canvas.addEventListener('pointerup',function(e){
+    var x=e.clientX||0,y=e.clientY||0;
+    if(downAt&&Math.hypot(x-downAt.x,y-downAt.y)<7&&Date.now()-downAt.t<450){
+      var f=evFlow(e); // tap injects a counter-rotating pair
+      vortices.push({u:f.u,v:f.v-0.07,g:GAMMA*1.15,age:0});
+      vortices.push({u:f.u,v:f.v+0.07,g:-GAMMA*1.15,age:0});
+    }
+    downAt=null;
+  });
+}
+var resizeTimer=null;
+function onResize(){if(still)return;clearTimeout(resizeTimer);resizeTimer=setTimeout(function(){setup();},180);}
+if(window.addEventListener)window.addEventListener('resize',onResize);
+if(window.visualViewport&&window.visualViewport.addEventListener)
+  window.visualViewport.addEventListener('resize',onResize);
+setup();
+var lastMs=(typeof performance!=='undefined'&&performance.now)?performance.now():0;
+var acc=0;
+function liveStep(nowMs){
+  if(nowMs&&lastMs)acc+=Math.min(0.1,(nowMs-lastMs)/1000);
+  lastMs=nowMs||lastMs;
+  var guard=0;
+  while(acc>=1/TICK&&guard<4){simTick();acc-=1/TICK;guard++;}
+  if(guard===4)acc=0;
+  if(guard>0)draw();
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(liveStep);
+}
+if(!still&&!reduced&&typeof requestAnimationFrame==='function')requestAnimationFrame(liveStep);
+})();
+</script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "c4dbf861b2db483c898c397039d027db"}'></script>
+</body>
+</html>
