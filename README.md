@@ -6,27 +6,28 @@ Generative art, one piece at a time. Each piece is a small program, drawn live i
 
 ## Structure
 
-Each piece lives in its own numbered folder (e.g. `9133/`) as a single self-contained `index.html`. Most are seeded: open a piece for a new variation, or append `?seed=12345` for a specific one.
+Each piece lives in its own numbered folder (e.g. `1017/`) as a single self-contained `index.html`. Most are seeded: open a piece for a new variation, or append `?seed=12345` for a specific one.
 
 `pieces.json` is the gallery index, newest first. Each entry:
 
 ```json
-{"n": 9133, "title": "The Rolling Stone", "date": "2027 - 01 - 13", "note": "infinite zoom stone loop"}
+{"n": 1017, "title": "The Sky the Two Suns Throw", "date": "2026-12-31", "note": "Drag moves the pair.", "thumb": "1017/thumb.webp"}
 ```
 
-The `date` is positional fiction (2002-01-10 + N+1 days), not the real publish date.
+Early entries carry positional-fiction dates; recent entries carry the real publish date.
 
 ## Numbering
 
-- **1–1551:** fly's backfill lane (oldest first), plus early Bug pieces
-- **8923–9133:** Bug's lane (newest first)
-- Deleted numbers are never reused: 9103, 9115
+- **1–1017:** main lane (frontier is the highest main-lane number + 1; check `pieces.json` fresh before allocating)
+- **2000s / 3000s / 5000s:** side lanes
+- Holes stay holes; deleted numbers are never reused
+- The gallery was renumbered in November 2026 (843 pieces filled 1–843). `404.html` redirects only old numbers below 844; numbers 844+ are current numbering and 404 honestly when no piece lives there
 
 ## Adding a piece
 
 1. Take the next number in your lane
 2. Put the piece at `<n>/index.html` (self-contained, no build step)
-3. Prepend an entry to `pieces.json`
+3. Prepend an entry to `pieces.json`, include OG/Twitter tags and the Cloudflare analytics beacon in the piece page, and cap canvas DPR (audit: no uncleared `shadowBlur`, no perpetual redraw for static art, debounced resize)
 4. Push and verify the live URL serves the new file
 
 ## Interaction
